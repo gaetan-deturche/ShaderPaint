@@ -14,6 +14,7 @@ use crate::code_assist::{Assist, ServiceDocument};
 use crate::code_editor::{CodeEditor, EditorDiagnostic};
 use crate::document::Document;
 use crate::editor::Action;
+use crate::icons::{self, Icon};
 use shaderpaint_core::language::LanguageClient;
 
 /// Per-layer UI state.
@@ -40,6 +41,11 @@ fn error_text(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).color(ui.visuals().error_fg_color));
 }
 
+/// The values column's narrowest width (points): a vector parameter's fields wrap under its swatch, never off it.
+const VALUES_MIN_WIDTH: f32 = 200.0;
+/// The widest a parameter name's column gets (longer names are truncated, the full name in the tooltip).
+const NAME_MAX_WIDTH: f32 = 110.0;
+
 /// The tab names: Common, then the passes.
 fn tab_names(effect: &Effect) -> Vec<String> {
     std::iter::once(COMMON_TAB.to_string()).chain(effect.passes.iter().map(|pass: &Pass| pass.name.clone())).collect()
@@ -53,11 +59,7 @@ impl EffectPanel {
         actions: &mut Vec<Action>,
         language: Option<&mut LanguageClient>,
     ) {
-        let Some(selected) = document.selected else {
-            ui.weak("Select a shader or generator layer");
-            return;
-        };
-        let Some(index) = document.stack.index_of(selected) else {
+        let Some(index) = document.selected.and_then(|selected: u64| document.stack.index_of(selected)) else {
             ui.weak("Select a shader or generator layer");
             return;
         };
@@ -66,8 +68,18 @@ impl EffectPanel {
             document.stack.layers[..index].iter().map(|layer: &Layer| (layer.id, layer.name.clone())).collect();
         let layer: &mut Layer = &mut document.stack.layers[index];
         let layer_id: u64 = layer.id;
+        let layer_name: String = layer.name.clone();
         let LayerContent::Effect(effect_layer) = &mut layer.content else {
-            ui.weak(format!("{} is a pixel layer: nothing to edit here", layer.name));
+            ui.horizontal(|ui: &mut Ui| {
+                ui.weak("Pixel layer");
+                if ui
+                    .button(icons::labelled(Icon::Plus, "Shader layer"))
+                    .on_hover_text("A shader layer above it, to edit here")
+                    .clicked()
+                {
+                    actions.push(Action::AddLayer(crate::layers_ui::NewLayer::Shader));
+                }
+            });
             return;
         };
         let state: &mut EffectUiState = self
@@ -77,30 +89,61 @@ impl EffectPanel {
         state.tab = state.tab.min(effect_layer.effect.passes.len());
 
         let mut values_changed: bool = false;
+        let mut reset: bool = false;
         ui.horizontal(|ui: &mut Ui| {
-            ui.label("Effect");
-            if ui.text_edit_singleline(&mut effect_layer.effect.name).changed() {
-                effect_layer.edited();
-            }
+            ui.label(icons::text(Icon::SquareFunction));
+            ui.strong(&layer_name);
             compile_status(ui, effect_layer);
-        });
-        egui::CollapsingHeader::new("Parameters").id_salt(("values", layer_id)).default_open(true).show(
-            ui,
-            |ui: &mut Ui| {
-                values_changed = values_ui(ui, effect_layer, &below, layer_id, actions);
-            },
-        );
-        egui::CollapsingHeader::new("Parameter table")
-            .id_salt(("table", layer_id))
-            .open(if state.show_table { Some(true) } else { None })
-            .show(ui, |ui: &mut Ui| {
-                state.show_table = false;
-                table_ui(ui, effect_layer);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui: &mut Ui| {
+                if icons::toggle(ui, state.show_generated, Icon::FileCode, "Show the generated HLSL (read only)")
+                    .clicked()
+                {
+                    state.show_generated = !state.show_generated;
+                }
+                if icons::toggle(
+                    ui,
+                    state.show_table,
+                    Icon::Table,
+                    "Edit the parameters: names, types, widgets, ranges",
+                )
+                .clicked()
+                {
+                    state.show_table = !state.show_table;
+                }
+                let has_params: bool = !effect_layer.effect.params.is_empty();
+                reset = icons::button_enabled(ui, has_params, Icon::RotateCcw, "Reset the values to their defaults")
+                    .clicked();
             });
+        });
         for problem in problems_for(&effect_layer.problems, &ProblemLocation::Effect) {
             error_text(ui, &problem.message);
         }
         ui.separator();
+        // Values (or the parameter table) on the left, the passes' code on the right
+        egui::Panel::left("effect values").resizable(true).default_size(380.0).min_size(VALUES_MIN_WIDTH).show(
+            ui,
+            |ui: &mut Ui| {
+                // Values wrap to the column (no sideways scroll); the table is wider than any column
+                let scroll: egui::ScrollArea =
+                    if state.show_table { egui::ScrollArea::both() } else { egui::ScrollArea::vertical() };
+                scroll.auto_shrink([false, false]).id_salt(("values", layer_id, state.show_table)).show(
+                    ui,
+                    |ui: &mut Ui| {
+                        if state.show_table {
+                            table_ui(ui, effect_layer);
+                        } else {
+                            values_changed = values_ui(ui, effect_layer, &below, layer_id, actions);
+                        }
+                    },
+                );
+            },
+        );
+        if reset {
+            for (value, param) in effect_layer.values.iter_mut().zip(&effect_layer.effect.params) {
+                *value = param.default;
+            }
+            values_changed = true;
+        }
         self.tabs_ui(ui, effect_layer, layer_id, language);
         if values_changed {
             layer.changed();
@@ -120,12 +163,16 @@ impl EffectPanel {
             for (tab, name) in names.iter().enumerate() {
                 let errors: usize =
                     effect_layer.diagnostics.iter().filter(|diagnostic| &diagnostic.tab == name).count();
-                let text: String = if errors > 0 { format!("{name} ({errors})") } else { name.clone() };
-                if ui.selectable_label(state.tab == tab, text).clicked() {
+                let badge: RichText = if errors > 0 {
+                    RichText::new(format!(" {errors}")).color(ui.visuals().error_fg_color).strong()
+                } else {
+                    RichText::new("")
+                };
+                if ui.add(egui::Button::selectable(state.tab == tab, (name.as_str(), badge))).clicked() {
                     state.tab = tab;
                 }
             }
-            if ui.button("+").on_hover_text("Add a pass before the output").clicked() {
+            if icons::button(ui, Icon::Plus, "Add a pass before the output").clicked() {
                 let mut name: String = "Pass".to_string();
                 let mut number: usize = 1;
                 while names.contains(&name) {
@@ -137,13 +184,22 @@ impl EffectPanel {
                 effect_layer.edited();
                 state.tab = position + 1;
             }
-            ui.separator();
-            ui.checkbox(&mut state.show_generated, "Generated HLSL");
+            if state.tab > 0 {
+                let (response, _) = egui::containers::menu::MenuButton::new(icons::text(Icon::Settings))
+                    .config(
+                        egui::containers::menu::MenuConfig::new()
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                    )
+                    .ui(ui, |ui: &mut Ui| pass_settings_ui(ui, effect_layer, state.tab - 1, &mut state.tab));
+                response.on_hover_text("This pass: name, size, format, order");
+            }
         });
-
-        let tab: usize = state.tab;
-        if tab > 0 {
-            pass_header_ui(ui, effect_layer, tab - 1, &mut state.tab);
+        if state.tab > 0 {
+            for location in [ProblemLocation::PassName(state.tab - 1), ProblemLocation::PassSize(state.tab - 1)] {
+                for problem in problems_for(&effect_layer.problems, &location) {
+                    error_text(ui, &problem.message);
+                }
+            }
         }
         let tab: usize = state.tab;
         let tab_name: String = tab_names(&effect_layer.effect)[tab].clone();
@@ -159,7 +215,39 @@ impl EffectPanel {
             })
             .collect();
         let show_generated: bool = state.show_generated;
-        let code_height: f32 = (ui.available_height() - 90.0).max(120.0);
+        // Every message of the effect, below the code (always visible): click one to go to its tab
+        let all_names: Vec<String> = tab_names(&effect_layer.effect);
+        let mut go_to: Option<usize> = None;
+        if !effect_layer.diagnostics.is_empty() {
+            egui::Panel::bottom(("effect errors", layer_id)).resizable(true).default_size(60.0).show(
+                ui,
+                |ui: &mut Ui| {
+                    egui::ScrollArea::vertical().id_salt(("errors", layer_id)).show(ui, |ui: &mut Ui| {
+                        for diagnostic in &effect_layer.diagnostics {
+                            let color: Color32 = if diagnostic.is_error {
+                                ui.visuals().error_fg_color
+                            } else {
+                                ui.visuals().warn_fg_color
+                            };
+                            let text: String = format!(
+                                "{} {}:{}:{}: {}",
+                                Icon::TriangleAlert.unicode(),
+                                diagnostic.tab,
+                                diagnostic.line,
+                                diagnostic.column,
+                                diagnostic.message
+                            );
+                            let label = egui::Label::new(RichText::new(text).color(color).monospace())
+                                .sense(egui::Sense::click());
+                            if ui.add(label).on_hover_text("Go to its tab").clicked() {
+                                go_to = all_names.iter().position(|name: &String| *name == diagnostic.tab);
+                            }
+                        }
+                    });
+                },
+            );
+        }
+        let code_height: f32 = ui.available_height().max(120.0);
         if show_generated {
             let pass_index: usize = tab.saturating_sub(1);
             let mut generated: String = effect_layer.generated(pass_index).unwrap_or_default();
@@ -205,40 +293,34 @@ impl EffectPanel {
                 effect_layer.edited();
             }
         }
-
-        // Every message of the effect: click one to go to its tab
-        let all_names: Vec<String> = tab_names(&effect_layer.effect);
-        egui::ScrollArea::vertical().id_salt(("errors", layer_id)).max_height(80.0).show(ui, |ui: &mut Ui| {
-            for diagnostic in &effect_layer.diagnostics {
-                let color: Color32 =
-                    if diagnostic.is_error { ui.visuals().error_fg_color } else { ui.visuals().warn_fg_color };
-                let text: String =
-                    format!("{}:{}:{}: {}", diagnostic.tab, diagnostic.line, diagnostic.column, diagnostic.message);
-                if ui
-                    .add(egui::Label::new(RichText::new(text).color(color).monospace()).sense(egui::Sense::click()))
-                    .clicked()
-                    && let Some(position) = all_names.iter().position(|name: &String| *name == diagnostic.tab)
-                {
-                    self.states.get_mut(&layer_id).expect("state").tab = position;
-                }
-            }
-        });
+        if let Some(position) = go_to {
+            self.states.get_mut(&layer_id).expect("state").tab = position;
+        }
     }
 }
 
+/// The compile state as an icon; the tooltip says it in words.
 fn compile_status(ui: &mut Ui, effect_layer: &EffectLayer) {
     let errors: usize = effect_layer.diagnostics.iter().filter(|diagnostic| diagnostic.is_error).count();
+    let warning = |ui: &mut Ui, count: Option<usize>, tooltip: String| {
+        let red: Color32 = ui.visuals().error_fg_color;
+        let text: RichText = match count {
+            Some(count) => RichText::new(format!("{} {count}", Icon::TriangleAlert.unicode())).size(icons::SIZE),
+            None => icons::text(Icon::TriangleAlert),
+        };
+        ui.label(text.color(red)).on_hover_text(tooltip);
+    };
     if let Some(hang) = &effect_layer.hang {
-        error_text(ui, &format!("disabled: {hang}"));
+        warning(ui, None, format!("Disabled: {hang}"));
     } else if !effect_layer.problems.is_empty() {
-        error_text(ui, &format!("{} table problem(s)", effect_layer.problems.len()));
+        warning(ui, Some(effect_layer.problems.len()), "Problems in the parameter table or the passes".into());
     } else if errors > 0 {
-        let note: &str = if effect_layer.is_compiled() { " (showing the last good version)" } else { "" };
-        error_text(ui, &format!("{errors} error(s){note}"));
+        let note: &str = if effect_layer.is_compiled() { ", showing the last good version" } else { "" };
+        warning(ui, Some(errors), format!("{errors} error(s){note}"));
     } else if effect_layer.compiled_version() == effect_layer.edit_version {
-        ui.label(RichText::new("compiled").color(Color32::from_rgb(110, 190, 110)));
+        ui.label(icons::text(Icon::CircleCheck).color(Color32::from_rgb(110, 190, 110))).on_hover_text("Compiled");
     } else {
-        ui.weak("compiling…");
+        ui.add(egui::Spinner::new()).on_hover_text("Compiling…");
     }
 }
 
@@ -252,57 +334,81 @@ fn values_ui(
 ) -> bool {
     let mut changed: bool = false;
     if effect_layer.effect.params.is_empty() {
-        ui.weak("No parameters: add some in the parameter table");
+        ui.weak(format!("No parameters: add some in the parameter table ({})", Icon::Table.unicode()));
     }
-    egui::Grid::new(("values grid", layer_id)).num_columns(2).spacing([10.0, 4.0]).show(ui, |ui: &mut Ui| {
-        for (index, param) in effect_layer.effect.params.iter().enumerate() {
-            ui.label(&param.name);
-            let value: &mut [f32; 4] = &mut effect_layer.values[index];
-            match (param.ty, param.widget) {
-                (ParamType::Image, _) => {
-                    let source: &mut ImageSource = &mut effect_layer.images[index];
-                    changed |= image_source_ui(ui, source, below, (layer_id, index), actions);
-                }
-                (ParamType::Bool, _) => {
-                    let mut flag: bool = value[0] != 0.0;
-                    if ui.checkbox(&mut flag, "").changed() {
-                        value[0] = flag as u32 as f32;
-                        changed = true;
+    let name_width: f32 = effect_layer
+        .effect
+        .params
+        .iter()
+        .map(|param: &Param| {
+            egui::WidgetText::from(param.name.as_str())
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+        .min(NAME_MAX_WIDTH);
+    for (index, param) in effect_layer.effect.params.iter().enumerate() {
+        ui.horizontal_top(|ui: &mut Ui| {
+            let row_height: f32 = ui.spacing().interact_size.y;
+            ui.allocate_ui_with_layout(
+                egui::vec2(name_width, row_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui: &mut Ui| {
+                    ui.add(egui::Label::new(&param.name).truncate()).on_hover_text(&param.name);
+                },
+            );
+            // The widgets wrap to the next line rather than past the column's edge
+            ui.horizontal_wrapped(|ui: &mut Ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 60.0).clamp(40.0, 160.0);
+                let value: &mut [f32; 4] = &mut effect_layer.values[index];
+                match (param.ty, param.widget) {
+                    (ParamType::Image, _) => {
+                        let source: &mut ImageSource = &mut effect_layer.images[index];
+                        changed |= image_source_ui(ui, source, below, (layer_id, index), actions);
                     }
-                }
-                (ParamType::Int, Widget::Enum) => {
-                    let labels: Vec<&str> = effect::enum_labels(&param.options);
-                    let current: usize = value[0].max(0.0) as usize;
-                    egui::ComboBox::from_id_salt(("enum", layer_id, index))
-                        .selected_text(labels.get(current).copied().unwrap_or("?"))
-                        .show_ui(ui, |ui: &mut Ui| {
-                            for (option, label) in labels.iter().enumerate() {
-                                if ui.selectable_label(current == option, *label).clicked() {
-                                    value[0] = option as f32;
-                                    changed = true;
+                    (ParamType::Bool, _) => {
+                        let mut flag: bool = value[0] != 0.0;
+                        if ui.checkbox(&mut flag, "").changed() {
+                            value[0] = flag as u32 as f32;
+                            changed = true;
+                        }
+                    }
+                    (ParamType::Int, Widget::Enum) => {
+                        let labels: Vec<&str> = effect::enum_labels(&param.options);
+                        let current: usize = value[0].max(0.0) as usize;
+                        egui::ComboBox::from_id_salt(("enum", layer_id, index))
+                            .selected_text(labels.get(current).copied().unwrap_or("?"))
+                            .show_ui(ui, |ui: &mut Ui| {
+                                for (option, label) in labels.iter().enumerate() {
+                                    if ui.selectable_label(current == option, *label).clicked() {
+                                        value[0] = option as f32;
+                                        changed = true;
+                                    }
                                 }
-                            }
-                        });
-                }
-                (ParamType::Int, Widget::Slider) => {
-                    let mut number: i32 = value[0] as i32;
-                    if ui.add(egui::Slider::new(&mut number, param.min as i32..=param.max as i32)).changed() {
-                        value[0] = number as f32;
-                        changed = true;
+                            });
                     }
-                }
-                (ParamType::Int, _) => {
-                    let mut number: i32 = value[0] as i32;
-                    if ui.add(egui::DragValue::new(&mut number).range(param.min as i32..=param.max as i32)).changed() {
-                        value[0] = number as f32;
-                        changed = true;
+                    (ParamType::Int, Widget::Slider) => {
+                        let mut number: i32 = value[0] as i32;
+                        if ui.add(egui::Slider::new(&mut number, param.min as i32..=param.max as i32)).changed() {
+                            value[0] = number as f32;
+                            changed = true;
+                        }
                     }
-                }
-                (ParamType::Float, Widget::Slider) => {
-                    changed |= ui.add(egui::Slider::new(&mut value[0], param.min..=param.max)).changed();
-                }
-                (ty, Widget::Color) => {
-                    ui.horizontal(|ui: &mut Ui| {
+                    (ParamType::Int, _) => {
+                        let mut number: i32 = value[0] as i32;
+                        if ui
+                            .add(egui::DragValue::new(&mut number).range(param.min as i32..=param.max as i32))
+                            .changed()
+                        {
+                            value[0] = number as f32;
+                            changed = true;
+                        }
+                    }
+                    (ParamType::Float, Widget::Slider) => {
+                        changed |= ui.add(egui::Slider::new(&mut value[0], param.min..=param.max)).changed();
+                    }
+                    (ty, Widget::Color) => {
                         if ty == ParamType::Float4 {
                             let mut rgba: egui::Rgba =
                                 egui::Rgba::from_rgba_unmultiplied(value[0], value[1], value[2], value[3]);
@@ -327,25 +433,16 @@ fn values_ui(
                         for component in value.iter_mut().take(ty.components()) {
                             changed |= ui.add(egui::DragValue::new(component).speed(0.01)).changed();
                         }
-                    });
-                }
-                (ty, _) => {
-                    ui.horizontal(|ui: &mut Ui| {
+                    }
+                    (ty, _) => {
                         for component in value.iter_mut().take(ty.components()) {
                             let range = param.min..=param.max;
                             changed |= ui.add(egui::DragValue::new(component).speed(0.01).range(range)).changed();
                         }
-                    });
+                    }
                 }
-            }
-            ui.end_row();
-        }
-    });
-    if !effect_layer.effect.params.is_empty() && ui.small_button("Reset values").clicked() {
-        for (value, param) in effect_layer.values.iter_mut().zip(&effect_layer.effect.params) {
-            *value = param.default;
-        }
-        changed = true;
+            });
+        });
     }
     changed
 }
@@ -379,16 +476,18 @@ fn image_source_ui(
                 changed = true;
             }
         }
-        if ui.selectable_label(false, "File…").clicked() {
+        if ui.selectable_label(false, icons::labelled(Icon::FolderOpen, "File…")).clicked() {
             actions.push(Action::PickImageInput { layer: id.0, param: id.1, path: None });
         }
     });
     // The file is embedded: reading it again from disk is the user's call
     if let ImageSource::File(file) = source
-        && ui
-            .small_button("Reload")
-            .on_hover_text(format!("Read {} again (the project keeps its own copy)", file.path.display()))
-            .clicked()
+        && icons::button(
+            ui,
+            Icon::RefreshCw,
+            &format!("Read {} again (the project keeps its own copy)", file.path.display()),
+        )
+        .clicked()
     {
         actions.push(Action::PickImageInput { layer: id.0, param: id.1, path: Some(file.path.clone()) });
     }
@@ -401,13 +500,22 @@ fn table_ui(ui: &mut Ui, effect_layer: &mut EffectLayer) {
     let mut remove: Option<usize> = None;
     let problems: Vec<Problem> = effect_layer.problems.clone();
     egui::Grid::new("param table").num_columns(8).spacing([6.0, 4.0]).striped(true).show(ui, |ui: &mut Ui| {
-        for header in ["Name", "Type", "Widget", "Default", "Min", "Max", "Options", ""] {
-            ui.strong(header);
+        for (header, tooltip) in [
+            ("Name", "The name the code uses"),
+            ("Type", "Its HLSL type"),
+            ("Widget", "How the value is edited on the left"),
+            ("Default", "The value Reset goes back to"),
+            ("Min", "Slider and drag limits"),
+            ("Max", "Slider and drag limits"),
+            ("Options", "An enum's choices, comma-separated (0, 1, 2… in the code)"),
+            ("", ""),
+        ] {
+            ui.strong(header).on_hover_text(tooltip);
         }
         ui.end_row();
         for (index, param) in effect_layer.effect.params.iter_mut().enumerate() {
             edited |= param_row_ui(ui, param, index);
-            if ui.small_button("✕").on_hover_text("Remove").clicked() {
+            if icons::button(ui, Icon::Trash2, "Remove the parameter").clicked() {
                 remove = Some(index);
             }
             ui.end_row();
@@ -434,7 +542,7 @@ fn table_ui(ui: &mut Ui, effect_layer: &mut EffectLayer) {
         effect_layer.images.remove(index);
         edited = true;
     }
-    if ui.button("+ Parameter").clicked() {
+    if icons::button(ui, Icon::Plus, "Add a parameter").clicked() {
         let mut name: String = "Value".to_string();
         let mut number: usize = 1;
         while effect_layer.effect.params.iter().any(|param: &Param| param.name == name) {
@@ -491,20 +599,22 @@ fn param_row_ui(ui: &mut Ui, param: &mut Param, index: usize) -> bool {
     edited
 }
 
-/// Name, size, format and order of a pass; removing it. `tab` follows the pass when it moves.
-fn pass_header_ui(ui: &mut Ui, effect_layer: &mut EffectLayer, pass_index: usize, tab: &mut usize) {
+/// Name, size, format and order of a pass; removing it (the gear popover). `tab` follows the pass when it moves.
+fn pass_settings_ui(ui: &mut Ui, effect_layer: &mut EffectLayer, pass_index: usize, tab: &mut usize) {
     let count: usize = effect_layer.effect.passes.len();
     let is_output: bool = pass_index + 1 == count;
     let mut edited: bool = false;
     let mut remove: bool = false;
     let mut swap_with: Option<usize> = None;
-    let problems: Vec<Problem> = effect_layer.problems.clone();
     let pass: &mut Pass = &mut effect_layer.effect.passes[pass_index];
-    ui.horizontal_wrapped(|ui: &mut Ui| {
-        ui.label("Pass");
-        edited |= ui.add(egui::TextEdit::singleline(&mut pass.name).desired_width(90.0)).changed();
+    ui.horizontal(|ui: &mut Ui| {
+        ui.label("Name");
+        edited |= ui.add(egui::TextEdit::singleline(&mut pass.name).desired_width(110.0)).changed();
+    });
+    ui.horizontal(|ui: &mut Ui| {
+        ui.label("Size");
         if is_output {
-            ui.weak("output: canvas size");
+            ui.weak("the canvas (the output pass)");
         } else {
             let mut fixed: bool = matches!(pass.size, PassSize::Fixed(..));
             egui::ComboBox::from_id_salt(("pass size", pass_index))
@@ -535,20 +645,22 @@ fn pass_header_ui(ui: &mut Ui, effect_layer: &mut EffectLayer, pass_index: usize
                     edited |= ui.selectable_value(&mut pass.format, PassFormat::Rgba32F, "RGBA32F").changed();
                 });
         }
-        if ui.add_enabled(pass_index > 0 && !is_output, egui::Button::new("Move left")).clicked() {
-            swap_with = Some(pass_index - 1);
-        }
-        if ui.add_enabled(pass_index + 2 < count, egui::Button::new("Move right")).clicked() {
-            swap_with = Some(pass_index + 1);
-        }
-        if ui.add_enabled(count > 1, egui::Button::new("Remove pass")).clicked() {
-            remove = true;
-        }
     });
-    for location in [ProblemLocation::PassName(pass_index), ProblemLocation::PassSize(pass_index)] {
-        for problem in problems_for(&problems, &location) {
-            error_text(ui, &problem.message);
-        }
+    ui.separator();
+    if ui
+        .add_enabled(pass_index > 0 && !is_output, egui::Button::new(icons::labelled(Icon::ArrowLeft, "Move left")))
+        .clicked()
+    {
+        swap_with = Some(pass_index - 1);
+    }
+    if ui
+        .add_enabled(pass_index + 2 < count, egui::Button::new(icons::labelled(Icon::ArrowRight, "Move right")))
+        .clicked()
+    {
+        swap_with = Some(pass_index + 1);
+    }
+    if ui.add_enabled(count > 1, egui::Button::new(icons::labelled(Icon::Trash2, "Remove the pass"))).clicked() {
+        remove = true;
     }
     if let Some(other) = swap_with {
         effect_layer.effect.passes.swap(pass_index, other);

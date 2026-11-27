@@ -365,6 +365,17 @@ impl AssistState {
         }
     }
 
+    /// IntelliSense answered: no request in flight, and a completion list or a signature is shown (scripts wait on it).
+    pub fn answered(&self) -> bool {
+        let completion: bool =
+            self.completion.as_ref().is_some_and(|popup| popup.request.is_none() && !popup.items.is_empty());
+        let signature: bool =
+            self.signature.as_ref().is_some_and(|popup| popup.request.is_none() && !popup.signatures.is_empty());
+        let waiting: bool = self.completion.as_ref().is_some_and(|popup| popup.request.is_some())
+            || self.signature.as_ref().is_some_and(|popup| popup.request.is_some());
+        !waiting && (completion || signature)
+    }
+
     pub fn wants_repaint(&self) -> bool {
         self.completion.as_ref().is_some_and(|popup| popup.request.is_some())
             || self.signature.as_ref().is_some_and(|popup| popup.request.is_some())

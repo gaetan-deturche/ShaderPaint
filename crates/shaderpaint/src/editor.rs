@@ -1,4 +1,4 @@
-//! The editor's UI: menu bar, status bar and the docked panels (canvas, layers, effect, image).
+//! The editor's UI: menu bar, status bar and the docked panels (canvas, layers, effect, history).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use crate::brush_ui::{self, BrushState};
 use crate::canvas::{CanvasDraw, CanvasPipeline, CanvasView};
 use crate::document::Document;
 use crate::effect_ui::EffectPanel;
+use crate::icons::{self, Icon};
 use crate::image_ops_ui::{self, CropTool, Dialog};
 use crate::layers_ui::NewLayer;
 use crate::selection_ui::{MaskCommand, Tool, ToolState};
@@ -28,7 +29,6 @@ pub enum Tab {
     Canvas,
     Layers,
     Effect,
-    Image,
     History,
 }
 
@@ -113,6 +113,9 @@ impl SrvHandles {
     }
 }
 
+const TOOL_STRIP_WIDTH: f32 = 36.0;
+const OPTIONS_BAR_HEIGHT: f32 = 30.0;
+
 /// Points per wheel "line" when the wheel reports pixels (touchpads), as egui-winit's line scroll.
 const POINTS_PER_NOTCH: f32 = 50.0;
 pub const MIN_EXPOSURE: f32 = -10.0;
@@ -189,12 +192,18 @@ pub struct Editor {
     pub autosaves_requested: u64,
     pub autosaves_written: u64,
     pub update: UpdateState,
+    /// Help → About is open.
+    about: bool,
+    /// Compiles, composite tiles or GPU work still running this frame (set by the app; scripts settle on it).
+    pub busy: bool,
 }
 
 /// A newer build on offer and how far taking it got.
 #[derive(Default)]
 pub struct UpdateState {
     pub offer: Option<Offer>,
+    /// Update checks answered so far (scripts wait on them).
+    pub checks: u32,
     pub progress: UpdateProgress,
     /// "Later": not shown again this session.
     pub hidden: bool,
@@ -213,10 +222,23 @@ pub enum UpdateProgress {
 pub fn default_dock() -> DockState<Tab> {
     let mut dock: DockState<Tab> = DockState::new(vec![Tab::Canvas]);
     let surface = dock.main_surface_mut();
-    let [canvas, layers] = surface.split_right(NodeIndex::root(), 0.74, vec![Tab::Layers, Tab::Image]);
+    let [canvas, layers] = surface.split_right(NodeIndex::root(), 0.74, vec![Tab::Layers]);
     surface.split_below(canvas, 0.55, vec![Tab::Effect]);
     surface.split_below(layers, 0.6, vec![Tab::History]);
     dock
+}
+
+/// The document's file, size and layers, for the status bar's tooltip.
+fn document_info(document: &Document) -> String {
+    let path: String = document.path.as_ref().map_or("not saved yet".into(), |path| path.display().to_string());
+    format!(
+        "{path}\n{} × {}, {}\n{} layer(s), {} GPU dispatches so far",
+        document.stack.width,
+        document.stack.height,
+        document.source,
+        document.stack.layers.len(),
+        document.stack.dispatches
+    )
 }
 
 fn format_rgba(rgba: [f32; 4]) -> String {
@@ -259,6 +281,8 @@ impl Editor {
             autosaves_requested: 0,
             autosaves_written: 0,
             update: UpdateState::default(),
+            about: false,
+            busy: false,
         }
     }
 
@@ -452,6 +476,13 @@ impl Editor {
             if self.tools.polygon_open() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                 self.tools.close_polygon(&mut self.actions);
             }
+            for key in [Key::H, Key::M, Key::L, Key::C, Key::B, Key::E] {
+                if let Some(tool) = Tool::for_key(key, self.tools.tool)
+                    && ui.input_mut(|input| input.consume_key(Modifiers::NONE, key))
+                {
+                    self.tools.choose(tool);
+                }
+            }
             let shortcuts: [(KeyboardShortcut, Action); 7] = [
                 (
                     KeyboardShortcut::new(Modifiers { shift: true, ..Modifiers::COMMAND }, Key::I),
@@ -500,6 +531,7 @@ impl Editor {
                 self.alert = None;
             }
         }
+        self.about_window(ui.ctx());
         egui::Panel::top("menu").show(ui, |ui: &mut Ui| {
             egui::MenuBar::new().ui(ui, |ui: &mut Ui| self.menus(ui));
         });
@@ -511,6 +543,28 @@ impl Editor {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, self);
         });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let mut open: bool = self.about;
+        egui::Window::new("About ShaderPaint").collapsible(false).resizable(false).open(&mut open).show(
+            ctx,
+            |ui: &mut Ui| {
+                ui.strong(format!("ShaderPaint {}", crate::VERSION));
+                ui.label("An image editor whose operations are HLSL shaders.");
+                ui.label(format!("GPU: {}", self.adapter_name));
+                ui.separator();
+                ui.label(
+                    "Icons: Lucide (lucide.dev), ISC licence, with an MIT notice for the icons derived from \
+                     Feather: LUCIDE-LICENSE.txt, next to shaderpaint.exe.",
+                );
+                ui.label(
+                    "Shader compiler: Microsoft DirectX Shader Compiler (DXC): DXC-LICENSE-MS.txt, next to \
+                     shaderpaint.exe.",
+                );
+            },
+        );
+        self.about = open;
     }
 
     fn menus(&mut self, ui: &mut Ui) {
@@ -622,35 +676,71 @@ impl Editor {
             if ui.button("Check for updates").clicked() {
                 self.actions.push(Action::CheckForUpdates);
             }
-            ui.add_enabled(false, egui::Label::new(format!("ShaderPaint {}", crate::VERSION)));
+            if ui.button("About ShaderPaint").clicked() {
+                self.about = true;
+            }
         });
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui: &mut Ui| {
             if let Some(hover) = &self.hover {
-                ui.monospace(format!("{:>5}, {:<5} {}", hover.x, hover.y, format_rgba(hover.rgba)));
+                ui.monospace(format!("{:>5}, {:<5} {}", hover.x, hover.y, format_rgba(hover.rgba)))
+                    .on_hover_text("x, y · the composite's linear R G B A");
             }
             if let Some((message, is_error)) = &self.status {
                 let color: egui::Color32 =
                     if *is_error { ui.visuals().error_fg_color } else { ui.visuals().text_color() };
-                ui.colored_label(color, message);
+                let response: egui::Response = ui.colored_label(color, message);
+                if let Some(document) = &self.document {
+                    response.on_hover_text(document_info(document));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui: &mut Ui| {
-                ui.label(&self.adapter_name);
+                ui.label(icons::text(Icon::Cpu).color(ui.visuals().weak_text_color()))
+                    .on_hover_text(format!("GPU: {}", self.adapter_name));
                 if self.document.is_some() {
-                    ui.label(format!("{:.1}%", self.view.zoom * 100.0));
+                    ui.label(format!("{:.0}%", self.view.zoom * 100.0))
+                        .on_hover_text("Zoom: the wheel at the pointer, Ctrl+0 fits, Ctrl+1 = 100%");
                 }
+                let exposure: &str = "View exposure: display only, the pixels never change (View → Reset exposure)";
+                ui.add(
+                    egui::DragValue::new(&mut self.exposure)
+                        .range(MIN_EXPOSURE..=MAX_EXPOSURE)
+                        .speed(0.05)
+                        .fixed_decimals(1)
+                        .suffix(" EV"),
+                )
+                .on_hover_text(exposure);
+                ui.label(icons::text(Icon::Sun).color(ui.visuals().weak_text_color())).on_hover_text(exposure);
             });
         });
     }
 
+    /// The options of the chosen tool, in a row of fixed height (the canvas below never moves).
+    fn options_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui: &mut Ui| {
+            let tool: Tool = self.tools.tool;
+            if tool.selects() {
+                self.tools.selection_options(ui);
+            } else if brush_ui::is_brush(tool) {
+                self.brush.options_ui(ui, tool, self.document.as_mut());
+            } else if tool == Tool::Crop
+                && let Some(size) = self.document.as_ref().map(Document::size)
+            {
+                image_ops_ui::crop_options(ui, &mut self.crop, size, &mut self.actions);
+            }
+        });
+    }
+
     fn canvas_ui(&mut self, ui: &mut Ui) {
-        self.tools.toolbar(ui);
+        egui::Panel::left("tool strip").resizable(false).exact_size(TOOL_STRIP_WIDTH).show(ui, |ui: &mut Ui| {
+            self.tools.strip(ui);
+        });
+        egui::Panel::top("tool options").resizable(false).exact_size(OPTIONS_BAR_HEIGHT).show(ui, |ui: &mut Ui| {
+            self.options_bar(ui);
+        });
         let tool: Tool = self.tools.tool;
-        if brush_ui::is_brush(tool) {
-            ui.horizontal_wrapped(|ui: &mut Ui| self.brush.options_ui(ui, tool, self.document.as_mut()));
-        }
         let rect: Rect = ui.available_rect_before_wrap();
         let response: egui::Response = ui.allocate_rect(rect, Sense::click_and_drag());
         let pixels_per_point: f32 = ui.ctx().pixels_per_point();
@@ -785,62 +875,6 @@ impl Editor {
             crop.paint(&ui.painter().with_clip_rect(rect), rect, &self.view, pixels_per_point, image_size);
         }
     }
-
-    fn image_ui(&mut self, ui: &mut Ui) {
-        let Some(document) = &self.document else {
-            ui.weak("No image");
-            return;
-        };
-        let size: [u32; 2] = document.size();
-        image_ops_ui::crop_panel(ui, &mut self.crop, size, &mut self.actions);
-        let Some(document) = &self.document else {
-            return;
-        };
-        egui::Grid::new("image_info").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui: &mut Ui| {
-            ui.label("File");
-            let path: String = document.path.as_ref().map(|path| path.display().to_string()).unwrap_or_default();
-            ui.label(document.file_name()).on_hover_text(path);
-            ui.end_row();
-            ui.label("Size");
-            ui.label(format!("{} × {}", document.stack.width, document.stack.height));
-            ui.end_row();
-            ui.label("Layers");
-            ui.label(format!("{} ({} GPU dispatches so far)", document.stack.layers.len(), document.stack.dispatches));
-            ui.end_row();
-            ui.label("Source");
-            ui.label(&document.source);
-            ui.end_row();
-            ui.label("Zoom");
-            ui.label(format!("{:.1}%", self.view.zoom * 100.0));
-            ui.end_row();
-        });
-        ui.separator();
-        ui.horizontal(|ui: &mut Ui| {
-            ui.label("Exposure");
-            ui.add(egui::Slider::new(&mut self.exposure, MIN_EXPOSURE..=MAX_EXPOSURE).step_by(0.1).suffix(" EV"));
-            if ui.small_button("Reset").clicked() {
-                self.exposure = 0.0;
-            }
-        });
-        ui.horizontal(|ui: &mut Ui| {
-            if ui.button("Fit").clicked() {
-                self.fit();
-            }
-            if ui.button("100%").clicked() {
-                self.actual_size();
-            }
-        });
-        ui.separator();
-        match &self.hover {
-            Some(hover) => {
-                ui.monospace(format!("Pixel {}, {}", hover.x, hover.y));
-                ui.monospace(format!("RGBA  {}", format_rgba(hover.rgba)));
-            }
-            None => {
-                ui.weak("Hover the image for pixel values");
-            }
-        }
-    }
 }
 
 impl TabViewer for Editor {
@@ -858,7 +892,6 @@ impl TabViewer for Editor {
             },
             Tab::Layers => "Layers".into(),
             Tab::Effect => "Effect".into(),
-            Tab::Image => "Image".into(),
             Tab::History => "History".into(),
         }
     }
@@ -885,7 +918,6 @@ impl TabViewer for Editor {
                     ui.weak("No document");
                 }
             },
-            Tab::Image => self.image_ui(ui),
             Tab::History => match &self.document {
                 Some(document) => {
                     crate::history_ui::history_ui(ui, &document.history, &mut self.actions, &mut self.history_rows)
@@ -904,7 +936,7 @@ impl TabViewer for Editor {
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
             Tab::Canvas | Tab::Effect => [false, false],
-            Tab::Layers | Tab::Image | Tab::History => [false, true],
+            Tab::Layers | Tab::History => [false, true],
         }
     }
 }

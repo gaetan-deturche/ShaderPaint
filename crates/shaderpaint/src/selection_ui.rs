@@ -14,6 +14,7 @@ use shaderpaint_core::mask::{self, FULL, MaskImage, SelectionMode, Shape};
 
 use crate::document::Document;
 use crate::editor::Action;
+use crate::icons::{self, Icon};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tool {
@@ -61,6 +62,49 @@ impl Tool {
         Tool::ALL.into_iter().find(|tool: &Tool| tool.label().eq_ignore_ascii_case(&text))
     }
 
+    pub fn icon(self) -> Icon {
+        match self {
+            Tool::Hand => Icon::Hand,
+            Tool::Rectangle => Icon::SquareDashed,
+            Tool::Ellipse => Icon::CircleDashed,
+            Tool::Lasso => Icon::Lasso,
+            Tool::Polygon => Icon::Pentagon,
+            Tool::Crop => Icon::Crop,
+            Tool::Brush => Icon::Brush,
+            Tool::Eraser => Icon::Eraser,
+            Tool::ShaderBrush => Icon::WandSparkles,
+        }
+    }
+
+    /// Its name and key, for the tool strip's tooltip.
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Tool::Hand => "Hand: drag to pan (H)",
+            Tool::Rectangle => "Rectangle select (M)",
+            Tool::Ellipse => "Ellipse select (M)",
+            Tool::Lasso => "Lasso (L)",
+            Tool::Polygon => "Polygon lasso: click the corners, double-click or Enter closes (L)",
+            Tool::Crop => "Crop (C)",
+            Tool::Brush => "Brush (B)",
+            Tool::Eraser => "Eraser (E)",
+            Tool::ShaderBrush => "Shader brush: paints a shader layer's effect (B)",
+        }
+    }
+
+    /// The tool a key chooses: H, M, L, C, B, E; a second press of M, L or B switches to the other tool of the pair.
+    pub fn for_key(key: egui::Key, current: Tool) -> Option<Tool> {
+        let pair = |first: Tool, second: Tool| if current == first { second } else { first };
+        match key {
+            egui::Key::H => Some(Tool::Hand),
+            egui::Key::M => Some(pair(Tool::Rectangle, Tool::Ellipse)),
+            egui::Key::L => Some(pair(Tool::Lasso, Tool::Polygon)),
+            egui::Key::C => Some(Tool::Crop),
+            egui::Key::B => Some(pair(Tool::Brush, Tool::ShaderBrush)),
+            egui::Key::E => Some(Tool::Eraser),
+            _ => None,
+        }
+    }
+
     pub fn selects(self) -> bool {
         matches!(self, Tool::Rectangle | Tool::Ellipse | Tool::Lasso | Tool::Polygon)
     }
@@ -105,6 +149,8 @@ pub struct ToolState {
     pub tool: Tool,
     /// Feather radius in image pixels for new selections.
     pub feather: f32,
+    /// The mode chosen in the options bar; Shift / Alt override it while held.
+    pub mode: SelectionMode,
     drag: Option<Drag>,
     /// Polygonal lasso points so far, and the mode of the first click.
     polygon: Vec<[f32; 2]>,
@@ -116,15 +162,12 @@ impl Default for ToolState {
         ToolState {
             tool: Tool::Hand,
             feather: 0.0,
+            mode: SelectionMode::Replace,
             drag: None,
             polygon: Vec::new(),
             polygon_mode: SelectionMode::Replace,
         }
     }
-}
-
-fn mode(modifiers: Modifiers) -> SelectionMode {
-    SelectionMode::from_modifiers(modifiers.shift, modifiers.alt)
 }
 
 fn rect_shape(start: Pos2, end: Pos2) -> [f32; 4] {
@@ -134,21 +177,50 @@ fn rect_shape(start: Pos2, end: Pos2) -> [f32; 4] {
 }
 
 impl ToolState {
-    pub fn toolbar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui: &mut Ui| {
+    /// The mode a new selection combines with: Shift adds, Alt subtracts, both intersect, else the chosen one.
+    fn mode(&self, modifiers: Modifiers) -> SelectionMode {
+        if modifiers.shift || modifiers.alt {
+            SelectionMode::from_modifiers(modifiers.shift, modifiers.alt)
+        } else {
+            self.mode
+        }
+    }
+
+    pub fn choose(&mut self, tool: Tool) {
+        self.tool = tool;
+        self.polygon.clear();
+    }
+
+    /// The vertical tool strip.
+    pub fn strip(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui: &mut Ui| {
             for tool in Tool::ALL {
-                if ui.selectable_label(self.tool == tool, tool.label()).clicked() {
-                    self.tool = tool;
-                    self.polygon.clear();
+                if tool == Tool::Brush {
+                    ui.separator();
+                }
+                if icons::toggle(ui, self.tool == tool, tool.icon(), tool.tooltip()).clicked() {
+                    self.choose(tool);
                 }
             }
-            if self.tool.selects() {
-                ui.separator();
-                ui.label("Feather");
-                ui.add(egui::DragValue::new(&mut self.feather).range(0.0..=200.0).speed(0.1).suffix(" px"));
-                ui.weak("Shift adds, Alt subtracts, both intersect");
-            }
         });
+    }
+
+    /// The selection tools' options: the combine mode and the feather radius.
+    pub fn selection_options(&mut self, ui: &mut Ui) {
+        let held: SelectionMode = self.mode(ui.input(|input| input.modifiers));
+        for (mode, icon, tooltip) in [
+            (SelectionMode::Replace, Icon::Square, "New selection"),
+            (SelectionMode::Add, Icon::SquaresUnite, "Add to the selection (hold Shift)"),
+            (SelectionMode::Subtract, Icon::SquaresSubtract, "Subtract from the selection (hold Alt)"),
+            (SelectionMode::Intersect, Icon::SquaresIntersect, "Intersect with the selection (hold Shift+Alt)"),
+        ] {
+            if icons::toggle(ui, held == mode, icon, tooltip).clicked() {
+                self.mode = mode;
+            }
+        }
+        ui.separator();
+        ui.label(icons::text(Icon::Feather)).on_hover_text("Feather: softens the edge of new selections");
+        ui.add(egui::DragValue::new(&mut self.feather).range(0.0..=200.0).speed(0.1).suffix(" px"));
     }
 
     /// Selection tool input on the canvas. `to_image` maps a screen position (points) to image pixels.
@@ -168,7 +240,7 @@ impl ToolState {
                 && let Some(position) = response.interact_pointer_pos()
             {
                 if self.polygon.is_empty() {
-                    self.polygon_mode = mode(modifiers);
+                    self.polygon_mode = self.mode(modifiers);
                 }
                 let point: Pos2 = to_image(position);
                 self.polygon.push([point.x, point.y]);
@@ -182,7 +254,8 @@ impl ToolState {
             && let Some(position) = response.interact_pointer_pos()
         {
             let start: Pos2 = to_image(position);
-            self.drag = Some(Drag { mode: mode(modifiers), start, end: start, points: vec![[start.x, start.y]] });
+            let mode: SelectionMode = self.mode(modifiers);
+            self.drag = Some(Drag { mode, start, end: start, points: vec![[start.x, start.y]] });
         }
         if let Some(drag) = &mut self.drag
             && response.dragged_by(PointerButton::Primary)
@@ -202,7 +275,7 @@ impl ToolState {
                 _ => Shape::Polygon(drag.points),
             };
             actions.push(Action::Select { shape, mode: drag.mode, feather: self.feather });
-        } else if response.clicked_by(PointerButton::Primary) && mode(modifiers) == SelectionMode::Replace {
+        } else if response.clicked_by(PointerButton::Primary) && self.mode(modifiers) == SelectionMode::Replace {
             // A click without a drag drops the selection
             actions.push(Action::Deselect);
         }

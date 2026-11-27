@@ -6,7 +6,8 @@ winit 0.30, egui 0.37 + egui_dock 0.22. The approved design and milestones (M0�
 zoom/pan/exposure, export); **M1** done (layers, effects, code editor, IntelliSense worker), **M2** done (undo history, canvas operations), **M3** done (selections, layer masks), **M4** done (brushes, pen pressure, shader
 brush), **M5** done (GPU fault resilience: tiled dispatch, device-loss detection, recovery from CPU copies), **M6**
 done (project files, crash-recovery autosave). Auto-update from GitHub releases + the release pipeline: below
-(**Releases**).
+(**Releases**). UI cleanup done (Lucide icons, tool strip + options bar, Layers / Effect / History / status bar
+reworked, Image tab removed; `Claude/DESIGN.md` **UI**, `Claude/ui-review/`).
 
 ## Layout
 
@@ -167,7 +168,8 @@ done (project files, crash-recovery autosave). Auto-update from GitHub releases 
   `new_key <folder>` (the real key: writes `shaderpaint.key`, `password.txt`, `shaderpaint.pub`, never overwrites,
   prints only the public key in `PUBKEY`'s spelling).
 - `packaging/shaderpaint.nsi` (port of `matterless.nsi`): per-user install in `%LOCALAPPDATA%\Programs\ShaderPaint`
-  (no UAC), the exe + `dxcompiler.dll` + `dxil.dll` + `DXC-LICENSE-MS.txt` side by side, Start-menu shortcut, HKCU
+  (no UAC), the exe + `dxcompiler.dll` + `dxil.dll` + `DXC-LICENSE-MS.txt` + `LUCIDE-LICENSE.txt` (from
+  `crates/shaderpaint/assets/LUCIDE-LICENSE`) side by side, Start-menu shortcut, HKCU
   uninstall entry; reads `/P /UPDATE /R /ARGS` by hand, waits up to 30 s for the old exe to let go. `makensis
   /DVERSION=… /DPAYLOAD=…\shaderpaint.exe /DDXC=…\third_party\dxc /DOUTFILE=… packaging\shaderpaint.nsi`
   (from PowerShell: Git Bash rewrites `/D…` into paths).
@@ -184,6 +186,12 @@ done (project files, crash-recovery autosave). Auto-update from GitHub releases 
     loads it back for the window (`SM_CXSMICON`) and the taskbar (`SM_CXICON`) with winit's
     `Icon::from_resource(1, …)`. `Claude/icon/check_exe_icon.py <exe> <ico>` reads the exe's icon back and
     compares it byte for byte.
+  - `icons.rs`: the interface's icons = Lucide (as MatterLess), `lucide_icons::Icon` (current names and old
+    aliases, compiler-checked) + the crate's `LUCIDE_FONT_BYTES` (~1 MB), registered by `install` (called in
+    `gpu_parts`, so a recovered device's fresh context gets it too) as the `lucide` family and as a fallback after
+    the Proportional / Monospace fonts (an icon can sit inline in any label). `text(icon)`, `labelled(icon, words)`,
+    `button` / `button_enabled` / `toggle` (icon + tooltip). ISC + MIT (Feather): `assets/LUCIDE-LICENSE` ships
+    next to the exe, Help → About says so. Pick icons on lucide.dev; the crate maps any current name.
   - `main.rs`: winit `ApplicationHandler`; one `Session` (window, swapchain, renderer, egui-winit state, editor,
     dock). Frame: `begin` → finished compiles → brush stroke and `composite` submissions (before the frame list
     executes, same queue) → UI pass (shows that composite) → egui render → present → hover pixel readback →
@@ -209,24 +217,40 @@ done (project files, crash-recovery autosave). Auto-update from GitHub releases 
     file and restarts the new build. `VERSION` (the crate's) is what the manifest is compared with.
   - `document.rs`: `Document` = path + `LayerStack` + selected layer + history; `dirty()` (history revision vs
     `saved_revision`), `save` (project), `open` (image or project), `restore` (a recovery file: unsaved, keeps
-    the file), `project_path` (where Save writes without asking), `recovery_file`, `into_cpu` / `from_cpu`. `layers_ui.rs`: the Layers panel.
-    `effect_ui.rs`: the Effect panel (values, parameter table, Common/pass tabs with size/format/order, per-tab
-    errors, read-only generated HLSL).
+    the file), `project_path` (where Save writes without asking), `recovery_file`, `into_cpu` / `from_cpu`.
+  - `layers_ui.rs`: the Layers panel. Top: the selected layer's blend combo + opacity slider. List (top first, a
+    `layer_row` each): eye toggle, kind icon (image / blend = shader / sparkles = generator), name (click selects,
+    double-click renames in place: the rename id lives in egui temp data, and the effect's name follows the
+    layer's), red warning icon (errors or a GPU hang), mask thumbnail (click = edit the mask, Alt+click = view it
+    alone, right-click = `mask_menu`); right-click on the name = Rename / Delete / mask menu. Footer (a bottom
+    panel): + menu (`add_menu`: Shader, Generator, Blur, Image…), mask menu (add reveal / hide / from selection,
+    or enabled / invert / view / delete / apply), up, down, delete. `hang_notice` under the top row.
+  - `effect_ui.rs`: the Effect panel. Header: function icon + layer name + `compile_status` (icon: check /
+    spinner / warning + count; the sentence is the tooltip) + reset values / parameter table / generated HLSL
+    icons (`EffectUiState::show_table`, `show_generated`). A resizable left panel holds the values or the table
+    (headers with tooltips, trash / + icons); the rest = pass tabs (error count as a red badge) + `+` + a gear
+    popover (`pass_settings_ui`: name, size, format, move, remove; `CloseOnClickOutside` so its combos work),
+    pass problems under the tabs, the code editor, and the effect's messages in a bottom strip (click = go to the
+    tab). A pixel layer shows "Pixel layer" + a "+ Shader layer" button.
   - `code_editor.rs`: `TextEdit` + highlighting layouter + gutter + squiggles. `code_assist.rs`: completion popup
     (filtered client-side, `__` names hidden, ↑/↓/Enter/Tab/Esc, Ctrl+Space), signature help on `(`/`,`, hover
     after 400 ms; positions map into the generated pass HLSL via `effect::tab_first_line`.
-  - `history_ui.rs` (click a row to jump), `image_ops_ui.rs` (Image menu, resize / canvas size / rotate dialogs,
-    crop tool: primary-drag on the canvas, Enter applies, Esc cancels). Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z are the
+  - `history_ui.rs` (undo / redo icons, step count and memory in the info icon's tooltip; click a row to jump),
+    `image_ops_ui.rs` (Image menu, resize / canvas size / rotate dialogs, crop tool: primary-drag on the canvas,
+    `crop_options` = x y w h + check / x in the options bar, Enter applies, Esc cancels). Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z are the
     document's unless a text field has focus (its own undo). Exports compile pending effects first.
-  - `selection_ui.rs`: tools (Hand, Rectangle, Ellipse, Lasso, Polygon, Crop; Shift adds, Alt subtracts, both
-    intersect; feather), and the selection-limited operations (Fill / Clear on the selected layer's pixels or, when
+  - `selection_ui.rs`: tools (`Tool`: label for scripts, `icon`, `tooltip` with its key, `for_key`: H, M
+    rectangle/ellipse, L lasso/polygon, C, B brush/shader brush, E; `ToolState::strip` = the vertical tool strip,
+    `choose`), selection options (`ToolState::mode` = replace / add / subtract / intersect icons, Shift / Alt
+    override while held and light up their icon; feather), and the selection-limited operations (Fill / Clear on the selected layer's pixels or, when
     its mask is the edit target, its mask; Copy / Paste as a layer; Crop to selection; mask add / toggle / invert
     / delete / apply). Selection changes are one history step each (`History::set_selection`: tiles + active
     flag). The canvas shader draws marching ants where the selection crosses 50% (t1) and the mask view.
     Layers panel: mask thumbnails (canvas pipeline callbacks), click = edit the mask, Alt+click = view it alone.
-  - `brush_ui.rs`: tools Brush / Eraser / Shader brush (`Tool`), the options row (size, hardness, opacity,
-    flow, spacing, colour, pressure toggles, the shader brush's layer picker + "+ Brush effect" = a hidden shader
-    layer), the cursor outline. A press on the canvas starts `Document::stroke` (target: the selected layer's mask
+  - `brush_ui.rs`: tools Brush / Eraser / Shader brush (`Tool`), the options (size, hardness, opacity, flow with
+    tooltips, colour, a pen menu "Pressure → size / → flow" (`pressure_opacity` scales flow), a "…" popover with
+    spacing, the shader brush's Effect combo whose last entry "New brush effect" adds a hidden shader layer), the
+    cursor outline. A press on the canvas starts `Document::stroke` (target: the selected layer's mask
     when `edit_mask`, else its pixels); `PointerMoved` events add points with the pen's force (egui-winit's
     `Event::Touch` at the same position, else 1 = mouse); release sets `stroke_done`. `main.rs` records the
     stroke into each frame before the composite and `Document::settle_stroke` commits it after present (forced
@@ -240,9 +264,15 @@ done (project files, crash-recovery autosave). Auto-update from GitHub releases 
     pixels, so 100% is 1:1 at any DPI; `zoom_around` keeps the point under the cursor; 4 wheel notches = 2×). The
     canvas is a paint callback: full-viewport triangle, `Load` when zoom ≥ 1 (origin rounded to whole pixels),
     bilinear `SampleLevel` below; × 2^EV, over a checkerboard by alpha, NaN = magenta, sRGB-encoded in the shader.
-  - `editor.rs`: menus, status bar, dock tabs (Canvas, Layers, Image, Effect). Canvas input: wheel zooms at the
-    cursor, primary or middle drag pans, Ctrl+0 fit, Ctrl+1 100%, Ctrl+O open (egui's `zoom_with_keyboard` is off
-    so Ctrl+0 is ours). The pixel readout is a GPU readback of the composite (one frame late).
+  - `editor.rs`: menus (Help: Check for updates, About), status bar (pixel readout, the last message with the
+    document's path / size / source / layers in its tooltip (`document_info`; messages name files, not paths), EV
+    exposure field, zoom %, GPU icon with the adapter name), dock tabs (Canvas, Layers, Effect, History; the Image
+    tab is gone). The Canvas tab: `canvas_ui` = a left panel (tool strip, `TOOL_STRIP_WIDTH`) + a top panel of
+    fixed height (`options_bar`, `OPTIONS_BAR_HEIGHT`: selection / brush / crop options, so the canvas never
+    moves) + the canvas. Tool keys (no modifier, no text field focused) go through `Tool::for_key`. Canvas input:
+    wheel zooms at the cursor, primary or middle drag pans, Ctrl+0 fit, Ctrl+1 100%, Ctrl+O open (egui's
+    `zoom_with_keyboard` is off so Ctrl+0 is ours). The pixel readout is a GPU readback of the composite (one
+    frame late).
   - `script.rs`: `--script` test automation (below).
 
 Conventions: explicit types on `let` bindings, `rustfmt.toml` (max_width 120), `cargo clippy --workspace
@@ -310,8 +340,9 @@ Conventions: explicit types on `let` bindings, `rustfmt.toml` (max_width 120), `
 ## GUI testing (never steal the user's focus)
 
 - Hidden desktop only (shared memory `no-focus-steal-gui-testing`). Tooling in `Claude/gui-test/` (ignored):
-  `run-hidden.ps1 -Script <file>` creates the `ShaderPaintTest` desktop, starts `target/debug/shaderpaint.exe
-  --script <file>` there (PID recorded at launch) and watches the user's desktop: a window or the foreground
+  `run-hidden.ps1 -Script <file> [-Exe <exe>] [-Desktop <name>]` creates a hidden desktop (default
+  `ShaderPaintTest`; parallel runs each name their own), starts the exe (default `target/debug/shaderpaint.exe`)
+  with `--script <file>` there (PID recorded at launch) and watches the user's desktop: a window or the foreground
   owned by that PID kills it. `UiNative.cs` is ShaderCalc's. `make_images.py` writes the test PNGs into `data/`.
 - Scripts (`script.rs` doc comment): `open`, `export`, `move`, `wheel`, `drag`, `key`, `exposure`, `wait`, `state`,
   `capture`, `quit`; M1: `new`, `add-layer`, `select`, `layer`, `param`, `add-param`, `code`, `wait-compile`,
@@ -328,6 +359,14 @@ Conventions: explicit types on `let` bindings, `rustfmt.toml` (max_width 120), `
   <download|install|later>`. Input is injected as egui events (the path egui-winit feeds), pointer coordinates in points
   from the canvas's top-left. `state` logs zoom/offset/exposure/canvas rect/hovered pixel to `<script>.log`;
   `capture` saves the back buffer as PNG (readable with the Read tool). Exit code 1 = a logged `error` line.
+  Condition waits (each fails the script after `WAIT_LIMIT`, 120 s): `settle` (at least one frame, then until no
+  action is queued and nothing compiles, composites (`Editor::busy`, set by the app each frame), paints, fits the
+  view or waits to lose the device), `wait-assist` (IntelliSense answered: `AssistState::answered`),
+  `wait-checks <n>` (n update checks answered), `wait-compile`, `wait-autosave`, `wait-update`. Scenarios use
+  them instead of `wait <frames>`, which stays only where nothing observable marks the moment: `wait 2` before
+  capturing an egui window or popup (its first frame is a sizing pass: m1_editor's completion and signature,
+  m6_project's question, m6_recovery_b's offer, the update windows) and after `cursor` (a focus request). The
+  frame-wait originals are in `scripts/frame_waits/` (`convert_waits.py` made the new ones).
   `scripts/scenario.txt` covers M0, `m1_layers.txt` layers/effects/errors, `m1_editor.txt` typing with completion, `m2_history.txt` edits + crop tool + rotations +
   History clicks + undo to the start, `m3_selection.txt` tool selections + masked shader layer + mask invert/view +
   fill + copy/paste + crop to selection + undo to the start, `m4_brushes.txt` mouse and pen strokes + a stroke
@@ -347,8 +386,28 @@ Conventions: explicit types on `let` bindings, `rustfmt.toml` (max_width 120), `
   `%TEMP%\ShaderPaint-<v>-update.exe` afterwards.
 - Run scenarios with `-ExtraArguments '--warp'` and `$env:SHADERPAINT_RECOVERY_DIR` set to a folder under
   `Claude/gui-test/out`: an app bug can remove the real GPU's device (it did once, 2026-11-27), and recovery
-  files must not land in the user's `%LOCALAPPDATA%`.
-- The hidden desktop runs at the user's 200% DPI (window 1280×800 points).
+  files must not land in the user's `%LOCALAPPDATA%`. A scripted run never looks for updates unless given a test
+  manifest (debug builds only), so tests never ask the real endpoint.
+- The hidden desktop runs at the user's 200% DPI (window 1280×800 points); `--ui-scale <s>` (any build) makes the
+  window 1280×800 points at s pixels per point whatever the monitor (`egui` zoom factor = s / monitor scale, set in
+  `gpu_parts`). Script coordinates are points, so they hit the same widgets; image pixels under a point are the
+  same after a fit (Ctrl+0), but not at the open's 1:1 view (100% = one screen pixel per image pixel): m2_history's
+  crop drag is 185 × 91 at 200% and 120 × 82 at 1 (both inside the image, the checks are unchanged).
+- Gates: `Claude/gui-test/gate.sh` (fmt + clippy `-D warnings` on the local toolchain and on 1.100.0, build, all
+  tests; logs in `out/gate/`) and `run-all.ps1 [-Jobs n] [-UiScale s] [-Exe <exe>] [-Only names]`: builds the
+  release exe in `target/gui-test-release` (never the user's `target/release`) and the debug one (the update
+  scenarios need its test manifest), or refuses an `-Exe` older than the sources; runs every scenario above on
+  WARP at `--ui-scale 1`, up to half the logical cores at once, each in its own job (process), hidden desktop
+  (`ShaderPaintTest-<name>`), recovery folder (`out/gate/recovery/<name>`) and update manifest
+  (`m6_recovery_a` → `m6_recovery_b` share one job and folder); checks each exit code (`scenario.txt` logs 2
+  errors on purpose and exits 1, `m6_recovery_a.txt` exits 3) and error lines, the export pairs that must be
+  byte-identical, update_offer's "would run" line, no recovery file left; a job that breaks fails the run; prints
+  the wall time and PASS / FAIL (exit 1). ~22 s (was ~456 s sequential, debug, 200%, frame waits; 2026-11-27).
+  The old runner is `run-all-sequential.ps1`. `make_ui_review.py <n>` writes `scripts/ui_review_after_<n>.txt`
+  (screenshots of the main states into `Claude/ui-review/after_<n>/`), run with `run-hidden.ps1` and no
+  `--ui-scale`: at the user's 200%, as they see it.
+- Script clicks (`drag primary x y x y` with the same point) press and release in one frame, which egui does
+  not take as a click: drive menus and buttons through editor state, not clicks.
 - `run-hidden.ps1 -SnapshotAfterSeconds <s> -SnapshotPath <png>` captures the whole window, title bar included
   (`snap-window.ps1` started on the hidden desktop: windows are only enumerable from their own desktop);
   `scripts/icon_window.txt` keeps a window open for it.

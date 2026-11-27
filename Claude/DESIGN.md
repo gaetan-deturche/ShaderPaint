@@ -44,7 +44,7 @@ An effect, as shown in the UI:
   min > max, default of the wrong type. The app generates the cbuffer and image bindings from it.
 - **Passes are tabs** (not necessarily separate files on disk). Each tab holds only the **body of `main`**, with
   `uv`, `pixel` and `Input` (composite below the layer) in scope, returning `float4`. Size (canvas × scale or
-  fixed) and format are settings in the tab header. Earlier passes are visible by name as images
+  fixed) and format are settings of the pass (its gear popover next to the tabs). Earlier passes are visible by name as images
   (`BlurH.Sample(uv)`); the last tab is the layer output. A **Common** tab holds helper functions shared by all
   passes (`#include` allowed).
 - **Images** (`Input`, image params, pass outputs) are generated wrappers: `.Sample(uv)`, `.Load(pixel)`, `.Size`,
@@ -129,10 +129,36 @@ fault; the D3D12 device is then lost. The app must survive it without losing wor
 ## Stack
 
 - Window: **winit**. Graphics: **D3D12** through the `windows` crate (as ShaderCalc).
-- UI: **egui** + **egui_dock** panels. egui has no D3D12 renderer: write one (~400 lines).
+- UI: **egui** + **egui_dock** panels, Lucide icons (see **UI**). egui has no D3D12 renderer: write one (~400
+  lines).
 - Canvas: composite shown inside egui as a user texture (SRV), with zoom/pan (point sampling when zoomed in).
 - Conventions (same as ShaderCalc): explicit types on `let` bindings, rustfmt max_width 120, clippy clean.
 - Tests: headless layer/effect output checked on **WARP** against reference images. GUI tests on a hidden desktop (never steal the user's focus).
+
+## UI (revised 2026-11-27)
+
+Fewer words, icons with tooltips (proposal: `Claude/ui-review/PROPOSAL.md`, screenshots `before/`, `after_N/`).
+
+- **Icons**: Lucide (as MatterLess), the `lucide-icons` crate's font, registered as an egui font family and as a
+  fallback after the text fonts (an icon can sit inline in any label). ISC + MIT for the Feather-derived icons:
+  `LUCIDE-LICENSE.txt` ships next to the exe (NSIS) and Help → About says so.
+- **Canvas tab**: a vertical **tool strip** (icons; keys H hand, M rectangle/ellipse, L lasso/polygon, C crop,
+  B brush/shader brush, E eraser; a second press of M, L or B switches within the pair) and a **fixed-height
+  options bar** (the canvas never moves when the tool changes): selection mode icons (replace / add / subtract /
+  intersect; Shift / Alt still override) + feather, brush size / hardness / opacity / flow / colour + pen pressure
+  menu + spacing popover + the shader brush's effect combo, crop x y w h + apply / cancel.
+- **Layers**: blend + opacity of the selected layer above the list; rows = eye, kind icon (image = pixel, blend =
+  shader, sparkles = generator), name (double-click renames; one name: the effect's follows the layer's),
+  warning icon, mask thumbnail (click edits it, Alt+click views it alone, right-click = mask menu); footer =
+  add menu, mask menu, up, down, delete.
+- **Effect**: header = name + compile status icon (tooltip in words) + reset / parameter table / generated HLSL
+  toggles; values (or the table) on the left, pass tabs (error badges) + gear popover (name, size, format, order,
+  remove) + code on the right; the effect's messages in a strip under the code (click = go to the tab).
+- **History**: undo / redo icons; step count and memory in a tooltip. **Status bar**: pixel readout, short
+  message (the document's path, size, source in its tooltip), EV exposure field, zoom, GPU icon (adapter name).
+- The **Image tab is gone** (crop → options bar; exposure, zoom, pixel → status bar; file info → tooltip).
+- **Docking kept** (the user's choice): the canvas stays a dock tab with the document name; the proposal's
+  "canvas as the central area, not a dock tab" was left out.
 
 ## Milestones
 
@@ -145,6 +171,8 @@ fault; the D3D12 device is then lost. The app must survive it without losing wor
 5. **M4**: brushes, pen pressure, shader brushes.
 6. **M5**: GPU fault resilience (tiled dispatch, device-loss detection with DRED, recovery from CPU copies).
 7. **M6**: project file save/load, plus crash-recovery autosave.
+8. **UI cleanup** (2026-11-27): Lucide icons, tool strip + options bar, Layers / Effect / History / status bar
+   reworked, Image tab removed (see **UI**).
 
 ## Risks
 

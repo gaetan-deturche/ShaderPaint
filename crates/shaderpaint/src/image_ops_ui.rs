@@ -5,6 +5,7 @@ use shaderpaint_core::canvas_ops::{Anchor, CanvasOp, Filter};
 
 use crate::canvas::CanvasView;
 use crate::editor::Action;
+use crate::icons::{self, Icon};
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Dialog {
@@ -224,35 +225,25 @@ pub fn dialog_window(ctx: &egui::Context, dialog: &mut Option<Dialog>, size: [u3
     }
 }
 
-/// The crop tool's numeric fields (in the Image panel while cropping).
-pub fn crop_panel(ui: &mut Ui, crop: &mut Option<CropTool>, size: [u32; 2], actions: &mut Vec<Action>) {
+/// The crop tool's fields in the options bar: drag on the canvas or type the rectangle.
+pub fn crop_options(ui: &mut Ui, crop: &mut Option<CropTool>, size: [u32; 2], actions: &mut Vec<Action>) {
     let Some(tool) = crop.as_mut() else {
         return;
     };
-    ui.separator();
-    ui.strong("Crop");
-    ui.weak("Drag on the canvas, or type the rectangle; Enter applies");
     let [mut x, mut y, mut width, mut height] = tool.rect.unwrap_or([0, 0, size[0], size[1]]);
-    ui.horizontal(|ui: &mut Ui| {
-        ui.label("x");
-        ui.add(egui::DragValue::new(&mut x).range(0..=size[0] - 1));
-        ui.label("y");
-        ui.add(egui::DragValue::new(&mut y).range(0..=size[1] - 1));
-    });
+    ui.label("x");
+    ui.add(egui::DragValue::new(&mut x).range(0..=size[0] - 1));
+    ui.label("y");
+    ui.add(egui::DragValue::new(&mut y).range(0..=size[1] - 1));
     let (max_width, max_height): (u32, u32) = (size[0] - x, size[1] - y);
-    ui.horizontal(|ui: &mut Ui| {
-        ui.label("w");
-        ui.add(egui::DragValue::new(&mut width).range(1..=max_width));
-        ui.label("h");
-        ui.add(egui::DragValue::new(&mut height).range(1..=max_height));
-    });
+    ui.label("w");
+    ui.add(egui::DragValue::new(&mut width).range(1..=max_width));
+    ui.label("h");
+    ui.add(egui::DragValue::new(&mut height).range(1..=max_height));
     tool.rect = Some([x, y, width.min(max_width), height.min(max_height)]);
     let op: Option<CanvasOp> = tool.op();
-    let (mut apply, mut cancel): (bool, bool) = (false, false);
-    ui.horizontal(|ui: &mut Ui| {
-        apply = ui.add_enabled(op.is_some(), egui::Button::new("Apply")).clicked();
-        cancel = ui.button("Cancel").clicked();
-    });
+    let apply: bool = icons::button_enabled(ui, op.is_some(), Icon::Check, "Crop (Enter)").clicked();
+    let cancel: bool = icons::button(ui, Icon::X, "Cancel (Esc)").clicked();
     if apply && let Some(op) = op {
         actions.push(Action::Canvas(op));
     }

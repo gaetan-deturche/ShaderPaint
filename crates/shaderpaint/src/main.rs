@@ -8,6 +8,7 @@ mod document;
 mod editor;
 mod effect_ui;
 mod history_ui;
+mod icons;
 mod image_ops_ui;
 mod layers_ui;
 mod script;
@@ -54,17 +55,32 @@ struct Options {
     adapter: AdapterKind,
     /// With `--script`: only parse it.
     check: bool,
+    /// `--ui-scale <pixels per point>`: the same 1280×800-point window at this scale whatever the monitor's DPI
+    /// (GUI tests run at 1: a quarter of the pixels of the user's 200%).
+    ui_scale: Option<f32>,
 }
 
-const USAGE: &str = "usage: shaderpaint [image] [--warp] [--script <file> [--check]]";
+const USAGE: &str = "usage: shaderpaint [image] [--warp] [--ui-scale <s>] [--script <file> [--check]]";
+
+/// The window's size in points.
+const WINDOW_POINTS: [f64; 2] = [1280.0, 800.0];
 
 fn parse_options() -> Result<Options> {
-    let mut options: Options = Options { open: None, script: None, adapter: AdapterKind::Hardware, check: false };
+    let mut options: Options =
+        Options { open: None, script: None, adapter: AdapterKind::Hardware, check: false, ui_scale: None };
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
             Some("--warp") => options.adapter = AdapterKind::Warp,
             Some("--check") => options.check = true,
+            Some("--ui-scale") => {
+                let value: String = arguments.next().and_then(|value| value.into_string().ok()).unwrap_or_default();
+                let scale: f32 = value.parse().map_err(|_| anyhow!("--ui-scale wants a number\n{USAGE}"))?;
+                if !(0.5..=4.0).contains(&scale) {
+                    bail!("--ui-scale {scale}: between 0.5 and 4");
+                }
+                options.ui_scale = Some(scale);
+            }
             Some("--script") => options.script = Some(arguments.next().ok_or_else(|| anyhow!(USAGE))?.into()),
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}\n{USAGE}"),
             _ => options.open = Some(argument.into()),
@@ -169,7 +185,7 @@ struct GpuParts {
     srv_handles: SrvHandles,
 }
 
-fn gpu_parts(gpu: &Gpu, window: &Window) -> Result<GpuParts> {
+fn gpu_parts(gpu: &Gpu, window: &Window, ui_scale: Option<f32>) -> Result<GpuParts> {
     let size = window.inner_size();
     let swapchain: Swapchain = Swapchain::new(gpu, window_handle(window)?, [size.width, size.height])?;
     let renderer: EguiRenderer = EguiRenderer::new(gpu, BACK_BUFFER_FORMAT, FRAME_COUNT)?;
@@ -178,6 +194,10 @@ fn gpu_parts(gpu: &Gpu, window: &Window) -> Result<GpuParts> {
     let context: egui::Context = egui::Context::default();
     // Ctrl+0 / Ctrl+1 are the view's shortcuts, not egui's UI zoom
     context.options_mut(|options: &mut egui::Options| options.zoom_with_keyboard = false);
+    icons::install(&context);
+    if let Some(scale) = ui_scale {
+        context.set_zoom_factor(scale / window.scale_factor() as f32);
+    }
     let egui_state: egui_winit::State = egui_winit::State::new(
         context,
         egui::ViewportId::ROOT,
@@ -209,14 +229,16 @@ fn window_title(editor: &Editor) -> String {
 
 impl App {
     fn create_session(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let attributes = Window::default_attributes()
-            .with_title("ShaderPaint")
-            .with_inner_size(LogicalSize::new(1280.0, 800.0))
-            .with_window_icon(app_icon(true))
-            .with_taskbar_icon(app_icon(false));
+        let attributes = Window::default_attributes().with_title("ShaderPaint");
+        let attributes = match self.options.ui_scale {
+            Some(scale) => attributes
+                .with_inner_size(PhysicalSize::new(WINDOW_POINTS[0] * scale as f64, WINDOW_POINTS[1] * scale as f64)),
+            None => attributes.with_inner_size(LogicalSize::new(WINDOW_POINTS[0], WINDOW_POINTS[1])),
+        };
+        let attributes = attributes.with_window_icon(app_icon(true)).with_taskbar_icon(app_icon(false));
         let window: Arc<Window> = Arc::new(event_loop.create_window(attributes)?);
         let gpu: &Gpu = self.gpu.as_ref().ok_or_else(|| anyhow!("no GPU"))?;
-        let parts: GpuParts = gpu_parts(gpu, &window)?;
+        let parts: GpuParts = gpu_parts(gpu, &window, self.options.ui_scale)?;
         let mut editor: Editor = Editor::new(parts.canvas_pipeline, gpu.adapter_name.clone(), parts.srv_handles);
         if let Some(path) = self.options.open.take() {
             editor.actions.push(Action::Open(Some(path)));
@@ -267,7 +289,7 @@ impl App {
         // The last references to the old device: D3D12 creates a new one only once it is gone
         drop(self.gpu.take());
         let gpu: Gpu = Gpu::new(self.options.adapter)?;
-        let parts: GpuParts = gpu_parts(&gpu, &window)?;
+        let parts: GpuParts = gpu_parts(&gpu, &window, self.options.ui_scale)?;
         editor.set_gpu(parts.canvas_pipeline, parts.srv_handles, gpu.adapter_name.clone());
         if let Some(document) = document {
             editor.document = Some(Document::from_cpu(&gpu, document)?);
@@ -345,6 +367,7 @@ impl App {
         }
 
         let mut input: egui::RawInput = session.egui_state.take_egui_input(&session.window);
+        session.editor.busy = compiling;
         let requests: FrameRequests = match &mut self.script {
             Some(script) => script.next_frame(&mut input, &mut session.editor),
             None => FrameRequests::default(),
@@ -506,13 +529,13 @@ impl App {
                     Document::restore(gpu, &path).map(|document: Document| {
                         let name: String = document.file_name();
                         session.editor.set_document(gpu, document);
-                        Some(format!("Restored {name} from {}", path.display()))
+                        Some(format!("Restored {name} from {}", file_name(&path)))
                     })
                 }
                 Action::DiscardRecovery(path) => {
                     session.editor.recoveries.retain(|recovery| recovery.path != path);
                     self.autosaver.delete(path.clone());
-                    Ok(Some(format!("Discarded {}", path.display())))
+                    Ok(Some(format!("Discarded {}", file_name(&path))))
                 }
                 Action::Proceed(_) => Ok(None),
                 Action::Open(path) => open_document(gpu, session, path),
@@ -628,6 +651,9 @@ impl App {
 
 /// An update check's or download's outcome, into the editor (and the script log).
 fn updated(editor: &mut Editor, script: Option<&mut Script>, event: UpdateEvent) {
+    if matches!(event, UpdateEvent::Looked { .. }) {
+        editor.update.checks += 1;
+    }
     let said: String = match event {
         UpdateEvent::Looked { result: Ok(Some(offer)), .. } => {
             let said: String =
@@ -768,7 +794,7 @@ fn add_image_layer(gpu: &Gpu, session: &mut Session, path: Option<PathBuf>) -> R
     };
     let document: &mut Document = session.editor.document.as_mut().ok_or_else(|| anyhow!("no document"))?;
     document.add_image_layer(gpu, &path)?;
-    Ok(Some(format!("Added {} as a layer", path.display())))
+    Ok(Some(format!("Added {} as a layer", file_name(&path))))
 }
 
 fn pick_image_input(session: &mut Session, layer: u64, param: usize, path: Option<PathBuf>) -> Result<Option<String>> {
@@ -782,7 +808,7 @@ fn pick_image_input(session: &mut Session, layer: u64, param: usize, path: Optio
     *effect_layer.images.get_mut(param).ok_or_else(|| anyhow!("no parameter {param}"))? =
         ImageSource::File(FileImage::read(&path)?);
     target.changed();
-    Ok(Some(format!("Image input {}", path.display())))
+    Ok(Some(format!("Image input {}", file_name(&path))))
 }
 
 /// Saves the document as a project: to its project file, or (`ask`, or none yet) where the user picks.
@@ -814,7 +840,7 @@ fn save_document(session: &mut Session, path: Option<PathBuf>, ask: bool) -> Res
     };
     let path: PathBuf = if project::is_project(&path) { path } else { path.with_extension(project::EXTENSION) };
     document.save(&path)?;
-    Ok(Some(format!("Saved {}", path.display())))
+    Ok(Some(format!("Saved {}", file_name(&path))))
 }
 
 fn open_document(gpu: &Gpu, session: &mut Session, path: Option<PathBuf>) -> Result<Option<String>> {
@@ -831,7 +857,7 @@ fn open_document(gpu: &Gpu, session: &mut Session, path: Option<PathBuf>) -> Res
         return Ok(None);
     };
     let document: Document = Document::open(gpu, &path)?;
-    let message: String = format!("Opened {} ({})", path.display(), document.source);
+    let message: String = format!("Opened {} ({})", file_name(&path), document.source);
     session.editor.set_document(gpu, document);
     Ok(Some(message))
 }
@@ -868,7 +894,12 @@ fn export_document(
         }
     };
     document.export(gpu, &path, format)?;
-    Ok(Some(format!("Exported {} as {}", path.display(), format.label())))
+    Ok(Some(format!("Exported {} as {}", file_name(&path), format.label())))
+}
+
+/// A path's file name, for the status bar (the document's full path is in its tooltip).
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// The back buffer as an 8-bit PNG (its bytes are already sRGB-encoded).
@@ -996,7 +1027,8 @@ fn run() -> Result<bool> {
     let event_loop: EventLoop<()> = EventLoop::new()?;
     let (sender, receiver): (Sender<UpdateEvent>, Receiver<UpdateEvent>) = std::sync::mpsc::channel();
     let updates: Updates = Updates { sender, receiver, proxy: event_loop.create_proxy() };
-    if update::asks() {
+    // A scripted run looks only when given a test manifest: tests never ask the real endpoint
+    if update::asks() && (script.is_none() || update::test_manifest().is_some()) {
         updates.look(false);
     }
     let mut app: App = App {

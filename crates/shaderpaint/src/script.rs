@@ -33,12 +33,19 @@
 //! cleanup: the recovery file stays).
 //! Updates (debug builds read `SHADERPAINT_UPDATE_MANIFEST` / `SHADERPAINT_UPDATE_PUBKEY` and never run the
 //! installer): `check-updates`, `wait-update <offered|ready|failed>` (until the offer reaches that state, logged),
-//! `update <download|install|later>` (the offer window's buttons).
+//! `update <download|install|later>` (the offer window's buttons), `wait-checks <n>` (until n update checks
+//! answered).
+//! Condition waits (each fails the script after `WAIT_LIMIT`): `settle` (at least one frame, then until nothing is
+//! queued, compiling, compositing, painting, fitting or waiting to lose the device: what most `wait <frames>` were
+//! for), `wait-assist` (at least one frame, then until IntelliSense answered and a completion list or signature is
+//! shown), `wait-compile`, `wait-autosave`, `wait-update`, `wait-checks`. Keep `wait <frames>` for what nothing
+//! observable marks (an egui window's first-frame sizing before a capture, a focus request).
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchPhase, Vec2};
@@ -61,13 +68,19 @@ enum Step {
     Action(Action),
     Exposure(f32),
     Wait(u32),
+    /// At least one frame, then until the editor is idle (deadline set on the first frame).
+    Settle(Option<Instant>),
+    /// At least one frame, then until IntelliSense answered.
+    WaitAssist(Option<Instant>),
+    /// Until this many update checks answered.
+    WaitChecks(u32, Option<Instant>),
     State,
     Capture(PathBuf),
     Quit,
     /// A document edit made directly on the editor state.
     Edit(Edit),
     /// Repeats until no effect waits for a compile (at most `frames` more frames).
-    WaitCompile(u32),
+    WaitCompile(Option<Instant>),
     Layers,
     Text(String),
     Cursor(u32, u32),
@@ -95,11 +108,11 @@ enum Step {
     Answer(String),
     Recovery(bool),
     /// Waits (at most this many frames) until the document's current state is autosaved.
-    WaitAutosave(u32),
+    WaitAutosave(Option<Instant>),
     Document,
     Crash,
     /// Waits (at most this many frames) until the update offer reaches a state.
-    WaitUpdate(String, u32),
+    WaitUpdate(String, Option<Instant>),
     Update(String),
 }
 
@@ -138,6 +151,36 @@ pub struct Script {
 pub struct FrameRequests {
     pub capture: Option<PathBuf>,
     pub quit: bool,
+}
+
+/// How long a condition wait may take before it fails the script.
+const WAIT_LIMIT: Duration = Duration::from_secs(120);
+
+/// Starts the wait's clock on its first frame; true once it has run out.
+fn expired(deadline: &mut Option<Instant>) -> bool {
+    let limit: Instant = *deadline.get_or_insert_with(|| Instant::now() + WAIT_LIMIT);
+    Instant::now() >= limit
+}
+
+/// What still keeps the editor busy, None once it is idle.
+fn busy_with(editor: &Editor) -> Option<&'static str> {
+    if !editor.actions.is_empty() {
+        return Some("queued actions");
+    }
+    if editor.simulate_loss.is_some() {
+        return Some("a device loss waiting for its layer");
+    }
+    if editor.fit_pending {
+        return Some("fitting the view");
+    }
+    if editor.busy {
+        return Some("compiles or composite tiles");
+    }
+    match &editor.document {
+        Some(document) if document.stroke.is_some() => Some("a brush stroke"),
+        Some(document) if document.stack.compiles_pending() => Some("compiles"),
+        _ => None,
+    }
 }
 
 fn number(words: &[&str], index: usize) -> Result<f32> {
@@ -277,11 +320,12 @@ fn parse(line: &str) -> Result<Vec<Step>> {
         "close" => vec![Step::Action(Action::Close)],
         "answer" => vec![Step::Answer(words.get(1).copied().unwrap_or("").to_string())],
         "recovery" => vec![Step::Recovery(words.get(1) == Some(&"restore"))],
-        "wait-autosave" => vec![Step::WaitAutosave(600)],
+        "wait-autosave" => vec![Step::WaitAutosave(None)],
         "document" => vec![Step::Document],
         "crash" => vec![Step::Crash],
         "check-updates" => vec![Step::Action(Action::CheckForUpdates)],
-        "wait-update" => vec![Step::WaitUpdate(words.get(1).copied().unwrap_or("").to_string(), 1200)],
+        "wait-update" => vec![Step::WaitUpdate(words.get(1).copied().unwrap_or("").to_string(), None)],
+        "wait-checks" => vec![Step::WaitChecks(number(&words, 1)? as u32, None)],
         "update" => vec![Step::Update(words.get(1).copied().unwrap_or("").to_string())],
         "reenable" => vec![Step::Edit(Edit::Reenable(rest(line, "reenable").to_string_lossy().into_owned()))],
         "image-input" => {
@@ -329,7 +373,9 @@ fn parse(line: &str) -> Result<Vec<Step>> {
             let text: String = unescape(parts.next().unwrap_or("").trim());
             vec![Step::Edit(Edit::Code(tab, text))]
         }
-        "wait-compile" => vec![Step::WaitCompile(600)],
+        "wait-compile" => vec![Step::WaitCompile(None)],
+        "settle" => vec![Step::Settle(None)],
+        "wait-assist" => vec![Step::WaitAssist(None)],
         "layers" => vec![Step::Layers],
         "type" => vec![Step::Text(unescape(line["type".len()..].trim_start()))],
         "completions" => vec![Step::Completions],
@@ -512,21 +558,55 @@ impl Script {
                         self.steps.push_front(Step::Wait(frames - 1));
                     }
                 }
+                Step::Settle(mut deadline) => {
+                    let first: bool = deadline.is_none();
+                    let busy: Option<&str> = busy_with(editor);
+                    if !first && busy.is_none() {
+                        continue;
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!("settle: still busy ({}) after {WAIT_LIMIT:?}", busy.unwrap_or("?")));
+                    } else {
+                        self.steps.push_front(Step::Settle(deadline));
+                    }
+                }
+                Step::WaitAssist(mut deadline) => {
+                    let first: bool = deadline.is_none();
+                    if !first && editor.effect_panel.editor.assist.answered() {
+                        continue;
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!("wait-assist: no IntelliSense answer after {WAIT_LIMIT:?}"));
+                    } else {
+                        self.steps.push_front(Step::WaitAssist(deadline));
+                    }
+                }
+                Step::WaitChecks(count, mut deadline) => {
+                    if editor.update.checks >= count {
+                        self.log(&format!("update checks answered: {}", editor.update.checks));
+                        continue;
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!(
+                            "wait-checks: {} of {count} update checks after {WAIT_LIMIT:?}",
+                            editor.update.checks
+                        ));
+                    } else {
+                        self.steps.push_front(Step::WaitChecks(count, deadline));
+                    }
+                }
                 Step::Action(action) => editor.actions.push(action),
                 Step::Edit(edit) => {
                     if let Err(error) = apply_edit(editor, &edit) {
                         self.fail(&format!("{edit:?}: {error:#}"));
                     }
                 }
-                Step::WaitCompile(frames) => {
+                Step::WaitCompile(mut deadline) => {
                     let pending: bool =
                         editor.document.as_ref().is_some_and(|document| document.stack.compiles_pending());
-                    if pending && frames > 0 {
-                        self.steps.push_front(Step::WaitCompile(frames - 1));
-                    } else if pending {
-                        self.fail("wait-compile: still compiling after 600 frames");
-                    } else {
+                    if !pending {
                         continue;
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!("wait-compile: still compiling after {WAIT_LIMIT:?}"));
+                    } else {
+                        self.steps.push_front(Step::WaitCompile(deadline));
                     }
                 }
                 Step::Layers => {
@@ -568,7 +648,7 @@ impl Script {
                     }
                     None => self.fail("recovery: nothing is offered"),
                 },
-                Step::WaitAutosave(frames) => {
+                Step::WaitAutosave(mut deadline) => {
                     let saved: bool = editor.document.as_ref().is_some_and(|document| {
                         document.dirty() && document.autosaved_revision == document.history.revision()
                     }) && editor.autosaves_requested > 0
@@ -576,10 +656,10 @@ impl Script {
                     if saved {
                         self.log(&format!("autosaved ({} so far)", editor.autosaves_written));
                         continue;
-                    } else if frames == 0 {
-                        self.fail("wait-autosave: no autosave within 600 frames");
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!("wait-autosave: no autosave within {WAIT_LIMIT:?}"));
                     } else {
-                        self.steps.push_front(Step::WaitAutosave(frames - 1));
+                        self.steps.push_front(Step::WaitAutosave(deadline));
                     }
                 }
                 Step::Document => {
@@ -600,7 +680,7 @@ impl Script {
                     self.log("crashing on purpose");
                     std::process::exit(3);
                 }
-                Step::WaitUpdate(state, frames) => {
+                Step::WaitUpdate(state, mut deadline) => {
                     let reached: bool = editor.update.offer.is_some()
                         && match state.as_str() {
                             "offered" => editor.update.progress == UpdateProgress::Idle,
@@ -617,10 +697,10 @@ impl Script {
                         });
                         self.log(&format!("update {state}: {offer} {:?}", editor.update.progress));
                         continue;
-                    } else if frames == 0 {
-                        self.fail(&format!("wait-update: not {state} within 1200 frames"));
+                    } else if expired(&mut deadline) {
+                        self.fail(&format!("wait-update: not {state} within {WAIT_LIMIT:?}"));
                     } else {
-                        self.steps.push_front(Step::WaitUpdate(state, frames - 1));
+                        self.steps.push_front(Step::WaitUpdate(state, deadline));
                     }
                 }
                 Step::Update(button) => match (button.as_str(), &editor.update.progress) {

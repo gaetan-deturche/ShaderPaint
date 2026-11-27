@@ -16,7 +16,8 @@
 ;   makensis /DVERSION=0.1.0 /DPAYLOAD=target\release\shaderpaint.exe /DDXC=third_party\dxc ^
 ;            /DOUTFILE=ShaderPaint-0.1.0-setup.exe packaging\shaderpaint.nsi
 ;
-; DXC (dxcompiler.dll, dxil.dll and its licence) goes next to the exe, where the app looks for it.
+; DXC (dxcompiler.dll, dxil.dll and its licence) goes next to the exe, where the app looks for it, and so does the
+; licence of the Lucide icons the app's font carries (ISC, with an MIT notice for the icons derived from Feather).
 
 Unicode true
 
@@ -142,6 +143,7 @@ Section "${APP}"
 !if /FileExists "${DXC}\LICENSE-LLVM.txt"
   File "/oname=DXC-LICENSE-LLVM.txt" "${DXC}\LICENSE-LLVM.txt"
 !endif
+  File "/oname=LUCIDE-LICENSE.txt" "..\crates\shaderpaint\assets\LUCIDE-LICENSE"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; Rewritten on an update so a moved install doesn't leave one pointing at nothing
@@ -182,6 +184,7 @@ Section "Uninstall"
   Delete "$INSTDIR\dxil.dll"
   Delete "$INSTDIR\DXC-LICENSE-MS.txt"
   Delete "$INSTDIR\DXC-LICENSE-LLVM.txt"
+  Delete "$INSTDIR\LUCIDE-LICENSE.txt"
   Delete "$INSTDIR\uninstall.exe"
   ; Only if empty: anything else there is the user's
   RMDir "$INSTDIR"

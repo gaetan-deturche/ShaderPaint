@@ -6,6 +6,7 @@ use shaderpaint_core::brush::{BrushMode, BrushSettings, Stroke};
 use shaderpaint_core::layers::{Layer, TileTarget};
 
 use crate::document::Document;
+use crate::icons::{self, Icon};
 use crate::selection_ui::Tool;
 
 #[derive(Default)]
@@ -38,26 +39,38 @@ pub fn stroke_label(stroke: &Stroke) -> String {
 }
 
 impl BrushState {
-    /// The tool bar's brush options.
+    /// The options bar's brush options.
     pub fn options_ui(&mut self, ui: &mut Ui, tool: Tool, document: Option<&mut Document>) {
         let settings: &mut BrushSettings = &mut self.settings;
-        ui.label("Size");
-        ui.add(egui::DragValue::new(&mut settings.size).range(1.0..=1000.0).speed(0.5).suffix(" px"));
-        ui.label("Hardness");
-        ui.add(egui::DragValue::new(&mut settings.hardness).range(0.0..=1.0).speed(0.01));
-        ui.label("Opacity");
-        ui.add(egui::DragValue::new(&mut settings.opacity).range(0.0..=1.0).speed(0.01));
-        ui.label("Flow");
-        ui.add(egui::DragValue::new(&mut settings.flow).range(0.01..=1.0).speed(0.01));
-        ui.label("Spacing");
-        ui.add(egui::DragValue::new(&mut settings.spacing).range(0.01..=2.0).speed(0.01))
-            .on_hover_text("Distance between dabs, as a fraction of the size");
+        for (label, value, range, speed, tooltip) in [
+            ("Size", &mut settings.size, 1.0..=1000.0, 0.5, "Diameter in image pixels"),
+            ("Hardness", &mut settings.hardness, 0.0..=1.0, 0.01, "1 = hard edge, 0 = soft to the centre"),
+            ("Opacity", &mut settings.opacity, 0.0..=1.0, 0.01, "The most one stroke can cover"),
+            ("Flow", &mut settings.flow, 0.01..=1.0, 0.01, "How much each dab adds"),
+        ] {
+            ui.label(label).on_hover_text(tooltip);
+            let suffix: &str = if label == "Size" { " px" } else { "" };
+            ui.add(egui::DragValue::new(value).range(range).speed(speed).suffix(suffix)).on_hover_text(tooltip);
+        }
         if tool == Tool::Brush {
             egui::color_picker::color_edit_button_rgb(ui, &mut settings.color)
                 .on_hover_text("Brush colour (linear); masks take its luminance");
         }
-        ui.toggle_value(&mut settings.pressure_size, "Pressure: size");
-        ui.toggle_value(&mut settings.pressure_opacity, "Pressure: opacity");
+        ui.menu_button(icons::text(Icon::PenTool), |ui: &mut Ui| {
+            ui.checkbox(&mut settings.pressure_size, "Pressure → size");
+            ui.checkbox(&mut settings.pressure_opacity, "Pressure → flow");
+        })
+        .response
+        .on_hover_text("Pen pressure");
+        ui.menu_button(icons::text(Icon::Ellipsis), |ui: &mut Ui| {
+            ui.horizontal(|ui: &mut Ui| {
+                ui.label("Spacing");
+                ui.add(egui::DragValue::new(&mut settings.spacing).range(0.01..=2.0).speed(0.01))
+                    .on_hover_text("Distance between dabs, as a fraction of the size");
+            });
+        })
+        .response
+        .on_hover_text("More brush settings");
         if tool == Tool::ShaderBrush
             && let Some(document) = document
         {
@@ -79,17 +92,25 @@ impl BrushState {
         let current: String = self
             .effect_layer
             .and_then(|id| effects.iter().find(|(effect, _)| *effect == id))
-            .map_or("(pick a shader layer)".into(), |(_, name)| name.clone());
+            .map_or("none".into(), |(_, name)| name.clone());
+        ui.separator();
+        ui.label("Effect");
+        let mut create: bool = false;
         egui::ComboBox::from_id_salt("brush effect")
             .selected_text(current)
             .show_ui(ui, |ui: &mut Ui| {
                 for (id, name) in &effects {
                     ui.selectable_value(&mut self.effect_layer, Some(*id), name);
                 }
+                ui.separator();
+                create = ui
+                    .button(icons::labelled(Icon::Plus, "New brush effect"))
+                    .on_hover_text("A hidden shader layer to edit in the Effect panel")
+                    .clicked();
             })
             .response
             .on_hover_text("The shader layer whose effect the brush paints, evaluated on the painted layer's pixels");
-        if ui.button("+ Brush effect").on_hover_text("A hidden shader layer to edit in the Effect panel").clicked() {
+        if create {
             let (effect, generator) = crate::layers_ui::NewLayer::Shader.effect();
             let id: u64 = document.stack.add_effect_layer("Brush effect", effect, generator);
             if let Some(layer) = document.stack.layer_mut(id) {
