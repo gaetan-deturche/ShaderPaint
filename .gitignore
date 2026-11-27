@@ -1,0 +1,12 @@
+target/
+# DXC redistributables, fetched by scripts/fetch-dxc.ps1
+third_party/dxc/
+.vs/
+.idea/
+*.user
+
+# Claude scratch scripts, test tooling and outputs; the design doc stays tracked.
+# `!Claude/` re-includes the folder in case a global excludes file ignores it.
+!Claude/
+Claude/*
+!Claude/DESIGN.md

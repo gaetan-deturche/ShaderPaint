@@ -1,0 +1,174 @@
+# Tag a version, get an installer the running app can find and trust (ported from MatterLess's release.yml).
+#
+# The app refuses an update it can't check against `update::PUBKEY`; the private half of that key lives only in
+# this repository's secrets (SHADERPAINT_SIGNING_KEY, SHADERPAINT_SIGNING_KEY_PASSWORD), never in the tree.
+#
+# Four artefacts, in order, each checked before the next:
+#
+#   shaderpaint.exe                    the app
+#   ShaderPaint-<version>-setup.exe    the installer (packaging/shaderpaint.nsi), with DXC next to the exe
+#   latest.json                        the manifest, signed (shaderpaint-release)
+#   the release itself                 published: a draft is invisible to the updater
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The tag to build, for a re-run of one that already exists"
+        required: true
+
+jobs:
+  release:
+    runs-on: windows-latest
+    permissions:
+      # `gh release create` writes to this repository
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      # The whole history: the notes fallback reads the commits since the last tag
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The same key as CI, so a tag build restores main's cache
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shaderpaint-windows
+
+      # The manifest is numbered from the tag and the app compares it with its crate version: if they drift, the
+      # app either never updates or is offered the build it already runs
+      - name: The tag and the crate agree
+        shell: pwsh
+        run: |
+          $crate = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages |
+            Where-Object { $_.name -eq "shaderpaint" }
+          $tagged = $env:TAG -replace '^v', ''
+          "the crate is $($crate.version), the tag is $tagged"
+          if ($crate.version -ne $tagged) {
+            throw "shaderpaint is $($crate.version) but the tag says $tagged -- bump the crate, or tag the version it is"
+          }
+
+      - name: Build the app
+        run: cargo build --release -p shaderpaint --bin shaderpaint
+
+      # dxcompiler.dll + dxil.dll ship next to the exe
+      - name: Fetch DXC
+        shell: pwsh
+        run: ./scripts/fetch-dxc.ps1
+
+      # Retried and checked: a feed timeout leaves choco "installing 0/0" with a success code, so fall back to
+      # NSIS's own release
+      - name: Install NSIS
+        run: |
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          foreach ($try in 1..3) {
+            if (Test-Path $makensis) { break }
+            choco install nsis -y --no-progress
+            if (-not (Test-Path $makensis)) { Start-Sleep -Seconds (20 * $try) }
+          }
+          if (-not (Test-Path $makensis)) {
+            $setup = Join-Path $env:RUNNER_TEMP "nsis-setup.exe"
+            Invoke-WebRequest -UserAgent "Wget" -MaximumRedirection 10 -OutFile $setup `
+              -Uri "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11-setup.exe"
+            Start-Process -FilePath $setup -ArgumentList "/S" -Wait
+          }
+          if (-not (Test-Path $makensis)) { throw "NSIS did not install" }
+
+      # Backslashes: NSIS reads a leading `/` in `File` as an option
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $payload = "$env:GITHUB_WORKSPACE\target\release\shaderpaint.exe"
+          $out = "$env:GITHUB_WORKSPACE\ShaderPaint-$version-setup.exe"
+          & "C:\Program Files (x86)\NSIS\makensis.exe" `
+            "/DVERSION=$version" "/DPAYLOAD=$payload" "/DOUTFILE=$out" `
+            "/DDXC=$env:GITHUB_WORKSPACE\third_party\dxc" `
+            "$env:GITHUB_WORKSPACE\packaging\shaderpaint.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
+          "SETUP=$out" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # What the update offer shows: the annotated tag's message, else the commit subjects since the last tag.
+      # The fetch matters: actions/checkout leaves a LIGHTWEIGHT tag, whose `%(contents)` is the commit's message
+      # (MatterLess shipped commit text as release notes that way). `--force`: the fetch would otherwise refuse to
+      # clobber the lightweight tag.
+      - name: What changed
+        shell: pwsh
+        run: |
+          git fetch --force origin "refs/tags/$($env:TAG):refs/tags/$($env:TAG)"
+          $global:LASTEXITCODE = 0
+          $notes = ""
+          if ((git tag -l --format='%(objecttype)' $env:TAG) -eq "tag") {
+            $notes = (git tag -l --format='%(contents)' $env:TAG | Out-String).Trim()
+          } else {
+            "$env:TAG is a lightweight tag: falling back to the commits"
+          }
+          if (-not $notes) {
+            $previous = git describe --tags --abbrev=0 "$env:TAG^" 2>$null
+            $range = if ($LASTEXITCODE -eq 0 -and $previous) { "$previous..$env:TAG" } else { $env:TAG }
+            $global:LASTEXITCODE = 0
+            $notes = ((git log --no-merges --format='%s' $range | Select-Object -First 30 |
+              ForEach-Object { "- $_" }) -join "`n").Trim()
+          }
+          if (-not $notes) { $notes = "No notes for this release." }
+          $path = "$env:GITHUB_WORKSPACE\notes.txt"
+          [System.IO.File]::WriteAllText($path, $notes)
+          "NOTES=$path" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "--- what the offer will show ---"
+          $notes
+
+      # The URL is known before the release exists: an asset always hangs off the tag under its name
+      - name: Sign it and write the manifest
+        shell: pwsh
+        env:
+          SHADERPAINT_SIGNING_KEY: ${{ secrets.SHADERPAINT_SIGNING_KEY }}
+          SHADERPAINT_SIGNING_KEY_PASSWORD: ${{ secrets.SHADERPAINT_SIGNING_KEY_PASSWORD }}
+        run: |
+          if (-not $env:SHADERPAINT_SIGNING_KEY) {
+            throw "SHADERPAINT_SIGNING_KEY is not set: add it to this repository's secrets"
+          }
+          $name = Split-Path $env:SETUP -Leaf
+          $url = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$name"
+          cargo run --release -p shaderpaint-release -- `
+            --installer "$env:SETUP" `
+            --tag "$env:TAG" `
+            --url "$url" `
+            --notes-file "$env:NOTES" `
+            --out "$env:GITHUB_WORKSPACE\latest.json"
+          if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+
+      # The app's own reader against the files about to be published: the one check that runs both halves together
+      - name: The app accepts what is about to be published
+        shell: pwsh
+        run: |
+          $said = cargo run --release -p shaderpaint --example what_update -- `
+            --manifest "$env:GITHUB_WORKSPACE\latest.json" `
+            --installer "$env:SETUP" 2>&1 | Out-String
+          $said
+          if ($said -notmatch "SIGNED") {
+            throw "the app would refuse this release"
+          }
+
+      # Not marked latest when a newer version is already out: the updater reads the latest release
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:TAG -replace '^v', ''
+          $newer = gh release list --limit 100 --json tagName -q '.[].tagName' |
+            ForEach-Object { $_ -replace '^v', '' } |
+            Where-Object { $_ -match '^\d+(\.\d+){1,3}$' -and [version]$_ -gt [version]$version }
+          $latest = if ($newer) { "--latest=false" } else { "--latest" }
+          if ($newer) { "$($newer -join ', ') already out: $env:TAG is not marked latest" }
+          gh release create "$env:TAG" `
+            "$env:SETUP" "$env:GITHUB_WORKSPACE\latest.json" `
+            --title "ShaderPaint $version" `
+            --notes-file "$env:NOTES" `
+            $latest

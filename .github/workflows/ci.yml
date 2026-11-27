@@ -1,0 +1,49 @@
+# Every push and pull request: formatting, clippy and the tests (ported from MatterLess's ci.yml).
+#
+# Windows only: the app is D3D12 + Win32. The tests run on WARP (Windows' software D3D12 device) and need DXC's
+# DLLs, which scripts/fetch-dxc.ps1 puts where .cargo/config.toml points them.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Re-run a check after a flake without an empty commit
+  workflow_dispatch:
+
+# A new push supersedes the run in flight for the same ref
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      # Shared with the release workflow, so a tag build starts from main's cache
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shaderpaint-windows
+
+      # Cheapest first: an obvious failure is reported in seconds
+      - name: Formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Fetch DXC
+        shell: pwsh
+        run: ./scripts/fetch-dxc.ps1
+
+      - name: Tests
+        run: cargo test --workspace

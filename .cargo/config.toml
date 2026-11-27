@@ -1,0 +1,3 @@
+[env]
+# dxcompiler.dll + dxil.dll (tests and `cargo run`); see scripts/fetch-dxc.ps1
+SHADERPAINT_DXC_DIR = { value = "third_party/dxc", relative = true }

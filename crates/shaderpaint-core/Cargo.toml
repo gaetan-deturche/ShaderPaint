@@ -1,0 +1,26 @@
+[package]
+name = "shaderpaint-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "ShaderPaint's GPU side: D3D12 device, DXC, textures, image files, egui renderer. No window."
+
+[dependencies]
+anyhow.workspace = true
+egui.workspace = true
+exr.workspace = true
+half.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+windows.workspace = true
+# Updates (`update.rs`): the manifest's signature check, versions, one blocking GET
+minisign-verify = "0.2.5"
+semver = "1.0.28"
+base64 = "0.22"
+ureq = "2.12"
+
+[dev-dependencies]
+# Signs as `shaderpaint-release` does, for the verification tests
+minisign = "0.9"
