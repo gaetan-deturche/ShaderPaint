@@ -157,6 +157,24 @@ pub fn bytes_per_pixel(format: DXGI_FORMAT) -> Result<u32> {
     }
 }
 
+/// Bytes per 4×4 block of a block-compressed (BC) format.
+pub fn block_bytes(format: DXGI_FORMAT) -> Option<u32> {
+    match format {
+        DXGI_FORMAT_BC1_UNORM | DXGI_FORMAT_BC1_UNORM_SRGB | DXGI_FORMAT_BC4_UNORM | DXGI_FORMAT_BC4_SNORM => Some(8),
+        DXGI_FORMAT_BC2_UNORM
+        | DXGI_FORMAT_BC2_UNORM_SRGB
+        | DXGI_FORMAT_BC3_UNORM
+        | DXGI_FORMAT_BC3_UNORM_SRGB
+        | DXGI_FORMAT_BC5_UNORM
+        | DXGI_FORMAT_BC5_SNORM
+        | DXGI_FORMAT_BC6H_UF16
+        | DXGI_FORMAT_BC6H_SF16
+        | DXGI_FORMAT_BC7_UNORM
+        | DXGI_FORMAT_BC7_UNORM_SRGB => Some(16),
+        _ => None,
+    }
+}
+
 const ROW_PITCH_ALIGNMENT: u32 = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
 
 fn aligned_row_pitch(row_bytes: u32) -> u32 {
@@ -512,7 +530,8 @@ impl Gpu {
     }
 
     /// Records a copy of tightly packed `pixels` into the `width`×`height` rectangle at (`x`, `y`) of `texture`
-    /// (which must be in COPY_DEST). Returns the upload buffer: keep it alive until the list has run.
+    /// (which must be in COPY_DEST). Returns the upload buffer: keep it alive until the list has run. For a
+    /// block-compressed format `pixels` holds rows of 4×4 blocks and the texture's size is a multiple of 4.
     #[allow(clippy::too_many_arguments)]
     pub fn record_upload(
         &self,
@@ -525,24 +544,25 @@ impl Gpu {
         height: u32,
         pixels: &[u8],
     ) -> Result<ID3D12Resource> {
-        let row_bytes: u32 = width * bytes_per_pixel(format)?;
-        if pixels.len() != (row_bytes * height) as usize {
-            return Err(anyhow!(
-                "upload of {width}x{height}: {} bytes instead of {}",
-                pixels.len(),
-                row_bytes * height
-            ));
+        let (row_bytes, rows, footprint_width, footprint_height): (u32, u32, u32, u32) = match block_bytes(format) {
+            Some(bytes) => {
+                (width.div_ceil(4) * bytes, height.div_ceil(4), width.div_ceil(4) * 4, height.div_ceil(4) * 4)
+            }
+            None => (width * bytes_per_pixel(format)?, height, width, height),
+        };
+        if pixels.len() != (row_bytes * rows) as usize {
+            return Err(anyhow!("upload of {width}x{height}: {} bytes instead of {}", pixels.len(), row_bytes * rows));
         }
         let row_pitch: u32 = aligned_row_pitch(row_bytes);
         let upload: ID3D12Resource = self.create_buffer(
             D3D12_HEAP_TYPE_UPLOAD,
-            row_pitch as u64 * height as u64,
+            row_pitch as u64 * rows as u64,
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )?;
         unsafe {
             let mut mapped: *mut c_void = std::ptr::null_mut();
             upload.Map(0, None, Some(&mut mapped)).context("map upload")?;
-            for row in 0..height as usize {
+            for row in 0..rows as usize {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr().add(row * row_bytes as usize),
                     (mapped as *mut u8).add(row * row_pitch as usize),
@@ -558,8 +578,8 @@ impl Gpu {
                         Offset: 0,
                         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                             Format: format,
-                            Width: width,
-                            Height: height,
+                            Width: footprint_width,
+                            Height: footprint_height,
                             Depth: 1,
                             RowPitch: row_pitch,
                         },

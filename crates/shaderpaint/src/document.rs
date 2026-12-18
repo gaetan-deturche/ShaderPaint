@@ -97,7 +97,7 @@ impl Document {
             let loaded: Project = project::load(path)?;
             return Document::from_project(gpu, loaded, Some(path.to_path_buf()));
         }
-        let loaded: LoadedImage = image_io::load(path)?;
+        let loaded: LoadedImage = image_io::load_on(gpu, path)?;
         let mut stack: LayerStack = LayerStack::new(gpu, loaded.image.width, loaded.image.height)?;
         let name: String = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or("Image".into());
         let id: u64 = stack.add_pixel_layer(gpu, &name, &loaded.image)?;
@@ -181,7 +181,7 @@ impl Document {
 
     /// Adds an image file as a pixel layer above the selection (it must be the canvas size).
     pub fn add_image_layer(&mut self, gpu: &Gpu, path: &Path) -> Result<u64> {
-        let loaded: LoadedImage = image_io::load(path)?;
+        let loaded: LoadedImage = image_io::load_on(gpu, path)?;
         let name: String = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or("Image".into());
         let id: u64 = self.stack.add_pixel_layer(gpu, &name, &loaded.image)?;
         self.place_above_selection(id);

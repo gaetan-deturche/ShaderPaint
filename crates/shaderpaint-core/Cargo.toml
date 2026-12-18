@@ -20,6 +20,8 @@ minisign-verify = "0.2.5"
 semver = "1.0.28"
 base64 = "0.22"
 ureq = "2.12"
+# DDS headers (`image_io::dds`)
+ddsfile = "0.6"
 
 [dev-dependencies]
 # Signs as `shaderpaint-release` does, for the verification tests

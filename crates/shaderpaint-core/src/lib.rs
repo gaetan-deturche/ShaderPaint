@@ -3,6 +3,7 @@
 pub mod brush;
 pub mod canvas_ops;
 pub mod compute;
+pub mod dds;
 pub mod descriptors;
 pub mod dxc;
 pub mod effect;

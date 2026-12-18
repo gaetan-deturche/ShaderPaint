@@ -2,7 +2,7 @@
 //! real input from egui-winit), one step per frame, and the log (`<file>.log`) records the editor state.
 //!
 //! Commands, one per line (`#` starts a comment); pointer coordinates are in points from the canvas's top-left:
-//! `open <path>`, `export <png8|png16|exr-half|exr-float> <path>`, `move <x> <y>`, `wheel <x> <y> <notches>`,
+//! `open <path>`, `export <png8|png16|exr-half|exr-float|dds8|dds-half|dds-float> <path>`, `move <x> <y>`, `wheel <x> <y> <notches>`,
 //! `drag <primary|middle> <x0> <y0> <x1> <y1>`, `key [ctrl+]<key>`, `exposure <ev>`, `wait <frames>`, `state`,
 //! `capture <png path>` (the back buffer), `quit`.
 //! Layers and effects (acting on the selected layer): `new <w> <h>`, `add-layer <shader|generator|blur>`,
@@ -264,6 +264,9 @@ fn parse(line: &str) -> Result<Vec<Step>> {
                 Some("png16") => ExportFormat::Png16,
                 Some("exr-half") => ExportFormat::ExrHalf,
                 Some("exr-float") => ExportFormat::ExrFloat,
+                Some("dds8") => ExportFormat::DdsRgba8Srgb,
+                Some("dds-half") => ExportFormat::DdsHalf,
+                Some("dds-float") => ExportFormat::DdsFloat,
                 other => bail!("unknown export format {other:?}"),
             };
             let path: PathBuf = PathBuf::from(line.splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim());

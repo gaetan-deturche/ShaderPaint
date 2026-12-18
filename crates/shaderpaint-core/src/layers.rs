@@ -1753,6 +1753,6 @@ fn upload_region(
 
 fn load_file_texture(gpu: &Gpu, file: &FileImage) -> std::result::Result<Texture, String> {
     let bytes: &Arc<Vec<u8>> = file.bytes.as_ref().ok_or_else(|| format!("{} is missing", file.path.display()))?;
-    let loaded = image_io::load_bytes(bytes, &file.path).map_err(|error| format!("{error:#}"))?;
+    let loaded = image_io::load_bytes_on(gpu, bytes, &file.path).map_err(|error| format!("{error:#}"))?;
     texture::upload_image(gpu, &loaded.image).map_err(|error| format!("{error:#}"))
 }

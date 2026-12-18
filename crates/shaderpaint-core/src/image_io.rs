@@ -1,11 +1,15 @@
 //! Image files ↔ linear RGBA16F pixels. 8/16-bit files are sRGB-encoded (decoded on open, encoded on export);
 //! HDR and EXR files are linear. Alpha is straight and stored as the file has it (EXR alpha is not unpremultiplied).
+//! DDS files: `dds` (block-compressed ones need the GPU: `load_on`).
 
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use half::f16;
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgba};
+
+use crate::dds;
+use crate::gpu::Gpu;
 
 /// Linear RGBA pixels, row-major, 4 halves per pixel.
 #[derive(Clone, PartialEq, Debug)]
@@ -35,11 +39,21 @@ pub enum ExportFormat {
     Png16,
     ExrHalf,
     ExrFloat,
+    DdsRgba8Srgb,
+    DdsHalf,
+    DdsFloat,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 4] =
-        [ExportFormat::Png8, ExportFormat::Png16, ExportFormat::ExrHalf, ExportFormat::ExrFloat];
+    pub const ALL: [ExportFormat; 7] = [
+        ExportFormat::Png8,
+        ExportFormat::Png16,
+        ExportFormat::ExrHalf,
+        ExportFormat::ExrFloat,
+        ExportFormat::DdsRgba8Srgb,
+        ExportFormat::DdsHalf,
+        ExportFormat::DdsFloat,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -47,6 +61,9 @@ impl ExportFormat {
             ExportFormat::Png16 => "PNG 16-bit (sRGB)",
             ExportFormat::ExrHalf => "EXR half (linear)",
             ExportFormat::ExrFloat => "EXR float (linear)",
+            ExportFormat::DdsRgba8Srgb => "DDS RGBA8 (sRGB)",
+            ExportFormat::DdsHalf => "DDS RGBA16F (linear)",
+            ExportFormat::DdsFloat => "DDS RGBA32F (linear)",
         }
     }
 
@@ -54,12 +71,13 @@ impl ExportFormat {
         match self {
             ExportFormat::Png8 | ExportFormat::Png16 => "png",
             ExportFormat::ExrHalf | ExportFormat::ExrFloat => "exr",
+            ExportFormat::DdsRgba8Srgb | ExportFormat::DdsHalf | ExportFormat::DdsFloat => "dds",
         }
     }
 }
 
 /// The file types `load` opens, for file dialogs.
-pub const OPEN_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "tga", "hdr", "exr", "pic"];
+pub const OPEN_EXTENSIONS: [&str; 8] = ["png", "jpg", "jpeg", "tga", "hdr", "exr", "pic", "dds"];
 
 pub fn srgb_to_linear(encoded: f32) -> f32 {
     if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).powf(2.4) }
@@ -70,14 +88,38 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
 }
 
 pub fn load(path: &Path) -> Result<LoadedImage> {
+    load_with(path, None)
+}
+
+/// `load`, block-compressed DDS files included (decoded on `gpu`).
+pub fn load_on(gpu: &Gpu, path: &Path) -> Result<LoadedImage> {
+    load_with(path, Some(gpu))
+}
+
+fn load_with(path: &Path, gpu: Option<&Gpu>) -> Result<LoadedImage> {
     let bytes: Vec<u8> = std::fs::read(path).with_context(|| format!("can't open {}", path.display()))?;
-    load_bytes(&bytes, path).with_context(|| format!("can't open {}", path.display()))
+    load_bytes_with(&bytes, path, gpu).with_context(|| format!("can't open {}", path.display()))
 }
 
 /// Decodes a file's bytes (`name`'s extension tells EXR apart; other formats are recognised by content).
 pub fn load_bytes(bytes: &[u8], name: &Path) -> Result<LoadedImage> {
+    load_bytes_with(bytes, name, None)
+}
+
+/// `load_bytes`, block-compressed DDS files included (decoded on `gpu`).
+pub fn load_bytes_on(gpu: &Gpu, bytes: &[u8], name: &Path) -> Result<LoadedImage> {
+    load_bytes_with(bytes, name, Some(gpu))
+}
+
+fn load_bytes_with(bytes: &[u8], name: &Path, gpu: Option<&Gpu>) -> Result<LoadedImage> {
     let extension: String =
         name.extension().map(|extension| extension.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if dds::is_dds(bytes) {
+        return dds::parse(bytes)?.decode(gpu);
+    }
+    if extension == "dds" {
+        bail!("not a DDS file (it doesn't start with \"DDS \")");
+    }
     if extension == "exr" || bytes.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
         return load_exr(bytes);
     }
@@ -190,6 +232,17 @@ pub fn save(image: &LinearImage, path: &Path, format: ExportFormat) -> Result<()
             (texel[0].to_f32(), texel[1].to_f32(), texel[2].to_f32(), texel[3].to_f32())
         })
         .map_err(|error| anyhow!("{error}")),
+        ExportFormat::DdsRgba8Srgb => {
+            let bytes: Vec<u8> = (0..image.pixels.len()).map(|index: usize| channel(index, 255.0) as u8).collect();
+            std::fs::write(path, dds::write(width, height, dds::ExportPixels::Rgba8Srgb(&bytes))).map_err(Into::into)
+        }
+        ExportFormat::DdsHalf => {
+            std::fs::write(path, dds::write(width, height, dds::ExportPixels::Half(&image.pixels))).map_err(Into::into)
+        }
+        ExportFormat::DdsFloat => {
+            let floats: Vec<f32> = image.pixels.iter().map(|value: &f16| value.to_f32()).collect();
+            std::fs::write(path, dds::write(width, height, dds::ExportPixels::Float(&floats))).map_err(Into::into)
+        }
     };
     result.with_context(|| format!("can't write {}", path.display()))
 }
