@@ -160,8 +160,8 @@ fn shader_layers_adjust_what_is_below() {
     let result: LinearImage = stack.render_image(&gpu).expect("render");
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
-            // The composite below: a pixel layer over nothing (no colour where alpha is 0)
-            let source: [f32; 4] = over(BlendMode::Normal, [0.0; 4], below.pixel(x, y), 1.0);
+            // The composite below: a pixel layer over nothing is a copy (colour kept where alpha is 0)
+            let source: [f32; 4] = below.pixel(x, y);
             let adjusted: [f32; 4] = [half(source[0] * 3.0), half(source[1] * 1.5), half(source[2] * 0.75), source[3]];
             let expected: [f32; 4] =
                 std::array::from_fn(|channel: usize| source[channel] + (adjusted[channel] - source[channel]) * 0.75);
@@ -274,10 +274,10 @@ fn half_size_intermediate_and_image_inputs() {
     compile(&gpu, &mut stack);
     stack.layer_mut(bottom_id).expect("bottom").visible = false;
     let result: LinearImage = stack.render_image(&gpu).expect("render");
-    // Small is 7×4 (13×7 × 0.5, rounded); the generator is opaque only where its alpha (Small.Size.x = 7) clamps
+    // Small is 7×4 (13×7 × 0.5, rounded); the only visible layer is a copy: alpha Small.Size.x = 7, unclamped
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
-            let expected: [f32; 4] = [bottom.pixel(x, y)[0], detail.pixel(x, y)[1], 704.0, 1.0];
+            let expected: [f32; 4] = [bottom.pixel(x, y)[0], detail.pixel(x, y)[1], 704.0, 7.0];
             assert_close(result.pixel(x, y), expected, 2e-3, &format!("at {x},{y}"));
         }
     }

@@ -2,6 +2,9 @@
 // Over (pixel and generator layers): W3C compositing with the separable blend modes.
 // Replace (shader layers, like adjustment layers): lerp(below, blend(below, effect), opacity), alpha included.
 // A layer mask multiplies the opacity per pixel in both cases.
+// Values are kept, not clamped, where nothing mixes: with nothing below, a layer is its own colour (any alpha, RGB
+// under alpha 0 included) with alpha × opacity; a shader layer at full opacity is blend(below, effect) as-is (at 0,
+// the composite below as-is). W3C "over" gives the same for alpha in [0, 1] up to rounding.
 
 cbuffer Blend : register(b0)
 {
@@ -66,7 +69,13 @@ void BlendMain(uint3 threadId : SV_DispatchThreadID)
     if (Replace != 0)
     {
         float4 blended = float4(BlendColor(below.rgb, layer.rgb), layer.a);
-        output[id.xy] = lerp(below, blended, opacity);
+        // lerp at 1 or 0 is not always exactly an end in floats
+        output[id.xy] = opacity >= 1.0 ? blended : opacity <= 0.0 ? below : lerp(below, blended, opacity);
+        return;
+    }
+    if (HasBelow == 0)
+    {
+        output[id.xy] = float4(layer.rgb, layer.a * opacity);
         return;
     }
     float layerAlpha = saturate(layer.a) * opacity;

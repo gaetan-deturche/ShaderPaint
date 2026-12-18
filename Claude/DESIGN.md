@@ -106,6 +106,27 @@ An effect, as shown in the UI:
     `%LOCALAPPDATA%\ShaderPaint\Recovery`, offered at the next start, deleted on a clean save/close.
 - **HDR viewing**: exposure control on the view only; image data is never clamped.
 
+## Compositing keeps values (added 2026-12-18)
+
+The composite is straight-alpha linear RGBA16F. Values are kept wherever nothing mixes them, so an image goes
+open → composite → float export (DDS / EXR half or float) bit-exact, whatever it holds: RGB under alpha 0 or
+negative alpha, alpha outside [0, 1], negative or above-1 colour.
+
+- **Nothing below** (the bottom visible layer, any kind, any blend mode): the result is the layer's own RGB, alpha
+  × opacity × mask, nothing clamped. At 100% unmasked that is a copy. (W3C "over" onto an empty background gives the
+  same colour for alpha in (0, 1]; it lost the colour at alpha 0 and clamped alpha.)
+- **Shader layers** (adjustments): `lerp(below, blend(below, effect), opacity × mask)`, but exactly
+  `blend(below, effect)` at 1 and exactly `below` at 0 (a float lerp's ends aren't exact). At Normal, 100%,
+  unmasked, the composite is the effect's output as-is, so a pass-through effect keeps every value.
+- **Everything else** composites as before: W3C "over" with the blend modes, the layer's and the below's alpha
+  clamped to [0, 1] inside the mixing (`saturate`), straight alpha out.
+- What clamps on purpose: the canvas display (alpha saturated, colour encoded for the screen), PNG exports, masks
+  (unorm), brush strokes on what they paint (pre-stroke pixels outside the dab stay bit-exact).
+- Visible change for existing documents: none for pixel / generator stacks (display clamps alpha; layers above
+  weight the composite below by its clamped alpha). A shader layer's effect now READS the composite below with
+  its colour under alpha 0 and its alpha unclamped: an effect that mixes neighbours (blur) picks up that hidden
+  colour at transparent edges instead of black, and one that reads `.a` sees values above 1 or below 0.
+
 ## GPU fault resilience (added 2026-11-27)
 
 User-written shaders can hang the GPU (infinite loop, a pass too heavy for the canvas) and trip the 2 s TDR, or

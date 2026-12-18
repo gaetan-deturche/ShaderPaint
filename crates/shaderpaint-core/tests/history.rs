@@ -248,8 +248,8 @@ fn pixel_edits_store_only_touched_tiles() {
     assert_eq!(history.bytes(), tile_bytes);
     assert!(history.bytes() < (width * height * 8) as usize * 2, "less than full before/after images");
     let after: LinearImage = stack.render_image(&gpu).expect("after");
-    // The composite clamps alpha to 1; colour stays HDR
-    assert_eq!(after.pixel(255, 255), [3.0, 3.0, 3.0, 1.0]);
+    // A single layer's composite is a copy: alpha 3 stays 3, colour stays HDR
+    assert_eq!(after.pixel(255, 255), [3.0, 3.0, 3.0, 3.0]);
     history.undo(&gpu, &mut stack).expect("undo");
     assert_same(&stack.render_image(&gpu).expect("undone"), &before, "tiles undo");
     history.redo(&gpu, &mut stack).expect("redo");
