@@ -10,6 +10,8 @@ use shaderpaint_core::image_io::{self, ExportFormat, LinearImage, LoadedImage};
 use shaderpaint_core::layers::{CpuStack, LayerStack};
 use shaderpaint_core::project::{self, DocumentState, Project};
 
+use crate::new_ui::NewStart;
+
 /// An autosave waits this long after the last change…
 pub const AUTOSAVE_QUIET: Duration = Duration::from_secs(2);
 /// …but no longer than this after the first unsaved one.
@@ -85,10 +87,22 @@ impl Document {
         }
     }
 
-    pub fn new(gpu: &Gpu, width: u32, height: u32) -> Result<Document> {
-        let stack: LayerStack = LayerStack::new(gpu, width, height)?;
+    /// A new canvas starting with `start`'s layer, selected (its history starts there).
+    pub fn new(gpu: &Gpu, width: u32, height: u32, start: NewStart) -> Result<Document> {
+        let mut stack: LayerStack = LayerStack::new(gpu, width, height)?;
+        let selected: Option<u64> = match start {
+            NewStart::Generator => {
+                Some(stack.add_effect_layer("Generator", crate::layers_ui::starter_generator(), true))
+            }
+            NewStart::Pixel => {
+                let transparent: LinearImage =
+                    LinearImage { width, height, pixels: vec![half::f16::ZERO; width as usize * height as usize * 4] };
+                Some(stack.add_pixel_layer(gpu, "Pixel layer", &transparent)?)
+            }
+            NewStart::Empty => None,
+        };
         let history: History = History::new(&stack);
-        Ok(Document::assemble(None, "new canvas".into(), stack, None, history, false))
+        Ok(Document::assemble(None, "new canvas".into(), stack, selected, history, false))
     }
 
     /// A project file, or a canvas the size of the image with the image as its first layer.

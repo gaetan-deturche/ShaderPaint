@@ -11,6 +11,7 @@ mod history_ui;
 mod icons;
 mod image_ops_ui;
 mod layers_ui;
+mod new_ui;
 mod script;
 mod selection_ui;
 mod swapchain;
@@ -422,10 +423,41 @@ impl App {
             &primitives,
             output.textures_delta,
         )?;
-        let captured: Option<Vec<u8>> =
-            session.swapchain.end(gpu, frame, requests.capture.is_some() || requests.probe.is_some())?;
+        let captured: Option<Vec<u8>> = session.swapchain.end(
+            gpu,
+            frame,
+            requests.capture.is_some() || requests.probe.is_some() || requests.strip_pixels,
+        )?;
         if let (Some(probe), Some(pixels), Some(script)) = (&requests.probe, &captured, &mut self.script) {
             check_probe(script, &session.editor, probe, output.pixels_per_point, session.swapchain.size, pixels);
+        }
+        if requests.strip_pixels
+            && let (Some(pixels), Some(script)) = (&captured, &mut self.script)
+        {
+            let selected: Option<(egui::Rect, egui::Rect)> =
+                session.editor.strip_layout.as_ref().and_then(|(panel, buttons)| {
+                    selection_ui::Tool::ALL
+                        .iter()
+                        .position(|tool| *tool == session.editor.tools.tool)
+                        .map(|index| (*panel, buttons[index]))
+                });
+            match selected {
+                Some((_, button))
+                    if session.editor.canvas_rect.is_some_and(|canvas| button.center().y > canvas.max.y) =>
+                {
+                    script.fail("check-layout: the selected tool's button is below the strip's bottom (clipped)")
+                }
+                Some((panel, button)) => {
+                    let row: u32 = (button.center().y * output.pixels_per_point) as u32;
+                    // Within the strip, not the options bar's own highlights
+                    let span: u32 = ((panel.max.x + 2.0) * output.pixels_per_point) as u32;
+                    let highlight: [u8; 3] = context.global_style().visuals.selection.bg_fill.to_array()[..3]
+                        .try_into()
+                        .expect("three channels");
+                    script.check_strip_pixels(row, span, highlight, session.swapchain.size, pixels);
+                }
+                None => script.fail("check-layout: no tool strip yet"),
+            }
         }
         if let (Some(path), Some(pixels)) = (&requests.capture, captured) {
             save_capture(path, session.swapchain.size, pixels)?;
@@ -560,10 +592,12 @@ impl App {
                 }
                 Action::Proceed(_) => Ok(None),
                 Action::Open(path) => open_document(gpu, session, path),
-                Action::New(width, height) => Document::new(gpu, width, height).map(|document: Document| {
-                    session.editor.set_document(gpu, document);
-                    Some(format!("New {width} × {height} canvas"))
-                }),
+                Action::New(width, height, start) => {
+                    Document::new(gpu, width, height, start).map(|document: Document| {
+                        session.editor.set_document(gpu, document);
+                        Some(format!("New {width} × {height} canvas"))
+                    })
+                }
                 Action::AddImageLayer(path) => add_image_layer(gpu, session, path),
                 Action::DeleteLayer(id) => {
                     if let Some(document) = &mut session.editor.document {
@@ -755,9 +789,11 @@ fn selection_action(gpu: &Gpu, editor: &mut Editor, action: &Action) -> Result<O
     let size: [u32; 2] = document.size();
     let message: Option<String> = match action {
         Action::AddLayer(kind) => {
-            let id: u64 = crate::layers_ui::add_layer(document, *kind);
+            let id: u64 = crate::layers_ui::add_layer(gpu, document, *kind)?;
             // A new shader layer is limited to the active selection
-            if document.stack.selection_active && *kind != crate::layers_ui::NewLayer::Generator {
+            if document.stack.selection_active
+                && matches!(kind, crate::layers_ui::NewLayer::Shader | crate::layers_ui::NewLayer::Blur)
+            {
                 let mask = selection_ui::selection_mask(document);
                 document.stack.set_mask(gpu, id, Some(mask))?;
             }
@@ -861,7 +897,15 @@ fn save_document(session: &mut Session, path: Option<PathBuf>, ask: bool) -> Res
     };
     let path: PathBuf = if project::is_project(&path) { path } else { path.with_extension(project::EXTENSION) };
     document.save(&path)?;
+    remember(&mut session.editor, &path);
     Ok(Some(format!("Saved {}", file_name(&path))))
+}
+
+/// Puts a file opened or saved on top of File → Open Recent (the list is a convenience: a write error only shows).
+fn remember(editor: &mut Editor, path: &Path) {
+    if let Err(error) = editor.recent.add(path) {
+        editor.status = Some((format!("Can't save the recent files list: {error:#}"), true));
+    }
 }
 
 fn open_document(gpu: &Gpu, session: &mut Session, path: Option<PathBuf>) -> Result<Option<String>> {
@@ -880,6 +924,7 @@ fn open_document(gpu: &Gpu, session: &mut Session, path: Option<PathBuf>) -> Res
     let document: Document = Document::open(gpu, &path)?;
     let message: String = format!("Opened {} ({})", file_name(&path), document.source);
     session.editor.set_document(gpu, document);
+    remember(&mut session.editor, &path);
     Ok(Some(message))
 }
 

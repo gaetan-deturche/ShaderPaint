@@ -17,5 +17,7 @@ pub mod layers;
 pub mod mask;
 pub mod pipeline;
 pub mod project;
+pub mod recent;
+pub mod settings;
 pub mod texture;
 pub mod update;

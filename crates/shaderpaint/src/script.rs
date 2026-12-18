@@ -4,13 +4,14 @@
 //! Commands, one per line (`#` starts a comment); pointer coordinates are in points from the canvas's top-left:
 //! `open <path>`, `export <png8|png16|exr-half|exr-float|dds8|dds-half|dds-float> <path>`, `move <x> <y>`, `wheel <x> <y> <notches>`,
 //! `drag <primary|middle> <x0> <y0> <x1> <y1>`, `key [ctrl+]<key>`, `exposure <ev>`, `wait <frames>`, `state`,
-//! `capture <png path>` (the back buffer), `quit`, `channels <all|none|any of rgba>` (the view's channel filter),
+//! `capture <png path>` (the back buffer), `quit`, `click <x> <y>` (press, release next frame), `open-recent <n>`,
+//! `recent [names…]` (logs File → Open Recent; with names, they must be its file names in order), `clear-recent`, `channels <all|none|any of rgba>` (the view's channel filter),
 //! `expect-pixel <image x> <image y> <r> <g> <b> [tolerance]` (the back buffer's 8-bit sRGB colour at that image
 //! pixel's centre, as drawn this frame; a mismatch is an error line).
 //! Layers and effects (acting on the selected layer): `new <w> <h>`, `add-layer <shader|generator|blur>`,
 //! `select <layer name>`, `layer <visible|opacity|blend> <value>`, `param <name> <values…>`,
 //! `add-param <name> <float|float2|float3|float4|int|bool|Image>`, `code <tab> <text>` (`\n` = new line),
-//! `wait-compile`, `layers` (logs the stack). Code editor: `cursor <line> <column>` (focuses the open tab's
+//! `wait-compile`, `layers [kinds…]` (logs the stack; with kinds, top first, they must match). Code editor: `cursor <line> <column>` (focuses the open tab's
 //! editor there), `type <text>` (text input), keys with `key`, `completions` (logs the popup's items).
 //! History and canvas: `undo`, `redo`, `history` (logs the steps), `click-history <row>` (0 = Start),
 //! `crop <x> <y> <w> <h>`, `crop-tool` (then `drag primary …` on the canvas and `key Enter`),
@@ -50,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::canvas;
+use crate::new_ui::NewStart;
 use anyhow::{Context, Result, anyhow, bail};
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchPhase, Vec2};
 use shaderpaint_core::canvas_ops::{Anchor, CanvasOp, Filter};
@@ -71,6 +73,13 @@ enum Step {
     Action(Action),
     Exposure(f32),
     Channels(u32),
+    /// File → Open Recent's entry n (1 = newest), as clicking it does.
+    OpenRecent(usize),
+    /// Logs the recent files list; with names, fails unless they are its file names in order.
+    Recent(Vec<String>),
+    /// Opens File → New…'s dialog.
+    NewDialog,
+    ClearRecent,
     ExpectPixel(Probe),
     Wait(u32),
     /// At least one frame, then until the editor is idle (deadline set on the first frame).
@@ -80,7 +89,8 @@ enum Step {
     /// Until this many update checks answered.
     WaitChecks(u32, Option<Instant>),
     State,
-    /// Logs the tool strip's and options bar's layout; strip buttons off-centre by more than 1 px fail.
+    /// Logs the tool strip's and options bar's layout; the selected tool's highlight, as drawn this frame, off
+    /// centre between the strip's visible edges by more than 1 px fails (so do rect overlaps).
     CheckLayout,
     Capture(PathBuf),
     Quit,
@@ -88,7 +98,8 @@ enum Step {
     Edit(Edit),
     /// Repeats until no effect waits for a compile (at most `frames` more frames).
     WaitCompile(Option<Instant>),
-    Layers,
+    /// Logs the stack; with kinds (top first), fails unless they are its layers' kinds.
+    Layers(Vec<String>),
     Text(String),
     Cursor(u32, u32),
     /// Logs the completion popup's visible items.
@@ -158,6 +169,8 @@ pub struct Script {
 pub struct FrameRequests {
     pub capture: Option<PathBuf>,
     pub probe: Option<Probe>,
+    /// `check-layout`: measure the tool strip in this frame's pixels.
+    pub strip_pixels: bool,
     pub quit: bool,
 }
 
@@ -292,6 +305,17 @@ fn parse(line: &str) -> Result<Vec<Step>> {
         "wheel" => {
             vec![Step::Pointer(vec![PointerStep::Move(point(&words, 1)?), PointerStep::Wheel(number(&words, 3)?)])]
         }
+        "click" => {
+            // Press, then release on the next frame: what egui takes as a click (menus, buttons)
+            let at: Pos2 = point(&words, 1)?;
+            vec![
+                Step::Pointer(vec![PointerStep::Move(at), PointerStep::Button(PointerButton::Primary, true)]),
+                Step::Pointer(vec![PointerStep::Button(PointerButton::Primary, false)]),
+            ]
+        }
+        "open-recent" => vec![Step::OpenRecent(number(&words, 1)? as usize)],
+        "recent" => vec![Step::Recent(words[1..].iter().map(|word: &&str| word.to_string()).collect())],
+        "clear-recent" => vec![Step::ClearRecent],
         "drag" => {
             let button: PointerButton = match words.get(1).copied() {
                 Some("primary") => PointerButton::Primary,
@@ -388,7 +412,15 @@ fn parse(line: &str) -> Result<Vec<Step>> {
         "check-layout" => vec![Step::CheckLayout],
         "capture" => vec![Step::Capture(rest(line, "capture"))],
         "quit" => vec![Step::Quit],
-        "new" => vec![Step::Action(Action::New(number(&words, 1)? as u32, number(&words, 2)? as u32))],
+        "new" => {
+            // Without a start word: no layer, as before File → New… had one
+            let start: NewStart = match words.get(3) {
+                Some(word) => NewStart::parse(word).ok_or_else(|| anyhow!("new <w> <h> [generator|pixel|empty]"))?,
+                None => NewStart::Empty,
+            };
+            vec![Step::Action(Action::New(number(&words, 1)? as u32, number(&words, 2)? as u32, start))]
+        }
+        "new-dialog" => vec![Step::NewDialog],
         "add-layer" => {
             let kind: &str = words.get(1).copied().unwrap_or("");
             vec![Step::Edit(Edit::AddLayer(NewLayer::parse(kind).ok_or_else(|| anyhow!("unknown layer kind {kind}"))?))]
@@ -422,7 +454,7 @@ fn parse(line: &str) -> Result<Vec<Step>> {
         "wait-compile" => vec![Step::WaitCompile(None)],
         "settle" => vec![Step::Settle(None)],
         "wait-assist" => vec![Step::WaitAssist(None)],
-        "layers" => vec![Step::Layers],
+        "layers" => vec![Step::Layers(words[1..].iter().map(|word: &&str| word.to_string()).collect())],
         "type" => vec![Step::Text(unescape(line["type".len()..].trim_start()))],
         "completions" => vec![Step::Completions],
         "undo" => vec![Step::Undo],
@@ -585,6 +617,37 @@ impl Script {
         }
     }
 
+    /// The selected tool's highlight against the strip as drawn: along the row through its centre, the highlight's
+    /// ends (its `highlight` colour), then outwards through the strip's background up to the lines that bound it
+    /// (the dock frame on the left, the strip's separator on the right).
+    pub fn check_strip_pixels(&mut self, row_y: u32, span: u32, highlight: [u8; 3], size: [u32; 2], pixels: &[u8]) {
+        let pixel = |x: u32| -> [u8; 3] {
+            let start: usize = ((row_y * size[0] + x) * 4) as usize;
+            [pixels[start], pixels[start + 1], pixels[start + 2]]
+        };
+        let near = |a: [u8; 3], b: [u8; 3]| -> bool { a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3) };
+        // Within the strip (`span` pixels from the window's left), not the options bar's highlights
+        let span: u32 = span.min(size[0]);
+        let lit: Vec<u32> = (0..span).filter(|x: &u32| near(pixel(*x), highlight)).collect();
+        let (Some(&start), Some(&end)) = (lit.first(), lit.last()) else {
+            return self.fail(&format!("check-layout: no highlight on row {row_y}"));
+        };
+        let background: [u8; 3] = pixel(end + 1);
+        let mut left: u32 = start;
+        while left > 0 && near(pixel(left - 1), background) {
+            left -= 1;
+        }
+        let mut right: u32 = end + 1;
+        while right + 1 < span && near(pixel(right + 1), background) {
+            right += 1;
+        }
+        let (gap_left, gap_right): (u32, u32) = (start - left, right - end);
+        let line: String = format!(
+            "layout pixels row {row_y}: strip {left}..{right}, highlight {start}..{end}, gaps {gap_left}/{gap_right} px"
+        );
+        if gap_left.abs_diff(gap_right) > 1 { self.fail(&line) } else { self.log(&line) }
+    }
+
     fn state_line(editor: &Editor) -> String {
         let mut line: String = format!(
             "state zoom={:.4} offset=({:.2}, {:.2}) exposure={:.2} channels={:04b}",
@@ -635,6 +698,37 @@ impl Script {
                 }
                 Step::CheckLayout => {
                     self.check_layout(editor);
+                    requests.strip_pixels = true;
+                }
+                Step::OpenRecent(number) => {
+                    match number.checked_sub(1).and_then(|index: usize| editor.recent.files.get(index)) {
+                        Some(path) => editor.actions.push(Action::Open(Some(path.clone()))),
+                        None => self.fail(&format!("open-recent {number}: {} recent files", editor.recent.files.len())),
+                    }
+                    continue;
+                }
+                Step::Recent(expected) => {
+                    let names: Vec<String> = editor
+                        .recent
+                        .files
+                        .iter()
+                        .map(|path| path.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned()))
+                        .collect();
+                    if !expected.is_empty() && names != expected {
+                        self.fail(&format!("recent {names:?}, expected {expected:?}"));
+                    } else {
+                        self.log(&format!("recent {names:?}"));
+                    }
+                    continue;
+                }
+                Step::NewDialog => {
+                    editor.open_new_dialog();
+                    continue;
+                }
+                Step::ClearRecent => {
+                    if let Err(error) = editor.recent.clear() {
+                        self.fail(&format!("clear-recent: {error:#}"));
+                    }
                     continue;
                 }
                 Step::Channels(bits) => {
@@ -706,9 +800,17 @@ impl Script {
                         self.steps.push_front(Step::WaitCompile(deadline));
                     }
                 }
-                Step::Layers => {
+                Step::Layers(expected) => {
                     for line in layers_lines(editor) {
                         self.log(&line);
+                    }
+                    if !expected.is_empty() {
+                        let kinds: Vec<String> = editor.document.as_ref().map_or(Vec::new(), |document| {
+                            document.stack.layers.iter().rev().map(|layer| layer.kind_label().to_string()).collect()
+                        });
+                        if kinds != expected {
+                            self.fail(&format!("layers {kinds:?}, expected {expected:?}"));
+                        }
                     }
                     continue;
                 }

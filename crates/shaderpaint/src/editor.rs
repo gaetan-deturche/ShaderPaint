@@ -22,6 +22,10 @@ use shaderpaint_core::image_io::LinearImage;
 use shaderpaint_core::language::LanguageClient;
 use shaderpaint_core::mask::{SelectionMode, Shape};
 use shaderpaint_core::project::{self, Recovery};
+use shaderpaint_core::recent::RecentFiles;
+use shaderpaint_core::settings::Settings;
+
+use crate::new_ui::{self, NewDialog, NewStart};
 use shaderpaint_core::update::{Installer, Offer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -36,7 +40,7 @@ pub enum Tab {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     Open(Option<PathBuf>),
-    New(u32, u32),
+    New(u32, u32, NewStart),
     AddImageLayer(Option<PathBuf>),
     DeleteLayer(u64),
     /// An image parameter reading a file.
@@ -125,6 +129,7 @@ pub const MIN_EXPOSURE: f32 = -10.0;
 pub const MAX_EXPOSURE: f32 = 10.0;
 
 const OPEN_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+const NEW_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const SAVE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const SAVE_AS_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers { shift: true, ..Modifiers::COMMAND }, Key::S);
@@ -205,6 +210,12 @@ pub struct Editor {
     pub confirm: Option<Action>,
     /// Recovery files from a session that didn't close cleanly, offered at startup.
     pub recoveries: Vec<Recovery>,
+    /// File → Open Recent (newest first).
+    pub recent: RecentFiles,
+    /// The per-user settings (the New dialog's last values).
+    pub settings: Settings,
+    /// File → New…'s dialog, while open.
+    pub new_dialog: Option<NewDialog>,
     /// Autosaves requested and written so far (scripts wait on them).
     pub autosaves_requested: u64,
     pub autosaves_written: u64,
@@ -298,6 +309,9 @@ impl Editor {
             simulate_loss: None,
             confirm: None,
             recoveries: Vec::new(),
+            recent: RecentFiles::load_default(),
+            settings: Settings::load_default(),
+            new_dialog: None,
             autosaves_requested: 0,
             autosaves_written: 0,
             update: UpdateState::default(),
@@ -467,6 +481,17 @@ impl Editor {
         }
         self.file_windows(ui.ctx());
         self.update_window(ui.ctx());
+        if ui.input_mut(|input| input.consume_shortcut(&NEW_SHORTCUT)) {
+            self.open_new_dialog();
+        }
+        if let Some(chosen) = new_ui::new_dialog_window(ui.ctx(), &mut self.new_dialog, &mut self.actions) {
+            self.settings.new_width = chosen.width;
+            self.settings.new_height = chosen.height;
+            self.settings.new_start = chosen.start.key().into();
+            if let Err(error) = self.settings.save_default() {
+                self.status = Some((format!("Can't save the settings: {error:#}"), true));
+            }
+        }
         if ui.input_mut(|input| input.consume_shortcut(&FIT_SHORTCUT)) {
             self.fit();
         }
@@ -595,14 +620,46 @@ impl Editor {
         self.about = open;
     }
 
+    /// File → New…: the dialog with the last values used.
+    pub fn open_new_dialog(&mut self) {
+        self.new_dialog = Some(NewDialog::from_settings(&self.settings));
+    }
+
+    /// Files newest first (a missing one disabled), Clear Recent. Opening one is File → Open with that path.
+    fn recent_menu(&mut self, ui: &mut Ui) {
+        if self.recent.files.is_empty() {
+            ui.add_enabled(false, egui::Button::new("No recent files"));
+            return;
+        }
+        for (index, path) in self.recent.files.iter().enumerate() {
+            let name: String =
+                path.file_name().map_or(path.display().to_string(), |name| name.to_string_lossy().into());
+            let exists: bool = path.exists();
+            let label: String = format!("{}  {name}{}", index + 1, if exists { "" } else { " (missing)" });
+            let tip: String = path.display().to_string();
+            let response: egui::Response =
+                ui.add_enabled(exists, egui::Button::new(label)).on_hover_text(&tip).on_disabled_hover_text(&tip);
+            if response.clicked() {
+                self.actions.push(Action::Open(Some(path.clone())));
+            }
+        }
+        ui.separator();
+        if ui.button("Clear Recent").clicked()
+            && let Err(error) = self.recent.clear()
+        {
+            self.status = Some((format!("Can't save the recent files list: {error:#}"), true));
+        }
+    }
+
     fn menus(&mut self, ui: &mut Ui) {
         let has_document: bool = self.document.is_some();
         ui.menu_button("File", |ui: &mut Ui| {
             if ui.add(egui::Button::new("Open…").shortcut_text(ui.ctx().format_shortcut(&OPEN_SHORTCUT))).clicked() {
                 self.actions.push(Action::Open(None));
             }
-            if ui.button("New 1024 × 1024").clicked() {
-                self.actions.push(Action::New(1024, 1024));
+            ui.menu_button("Open Recent", |ui: &mut Ui| self.recent_menu(ui));
+            if ui.add(egui::Button::new("New…").shortcut_text(ui.ctx().format_shortcut(&NEW_SHORTCUT))).clicked() {
+                self.open_new_dialog();
             }
             let save = egui::Button::new("Save").shortcut_text(ui.ctx().format_shortcut(&SAVE_SHORTCUT));
             if ui.add_enabled(has_document, save).clicked() {
@@ -858,7 +915,7 @@ impl Editor {
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "File > Open (Ctrl+O), or drop an image or project here",
+                "File > New (Ctrl+N) or Open (Ctrl+O), or drop an image or project here",
                 egui::FontId::proportional(16.0),
                 ui.visuals().weak_text_color(),
             );
@@ -949,9 +1006,10 @@ impl Editor {
                 .and_then(|layer| layer.mask.as_ref())
                 .map(|mask| mask.slot.preview_srv)
         });
+        // No composite (no visible layer): the document's area, transparent over the checkerboard
         let image_srv: Option<D3D12_GPU_DESCRIPTOR_HANDLE> = match mask_srv {
             Some(slot) => Some(self.srv_handles.handle(slot)),
-            None => self.canvas_image,
+            None => self.canvas_image.or_else(|| Some(self.srv_handles.handle(document.stack.empty_srv()))),
         };
         let selection_srv: Option<D3D12_GPU_DESCRIPTOR_HANDLE> =
             document.stack.selection_active.then(|| self.srv_handles.handle(document.stack.selection.texture.srv));
@@ -969,6 +1027,13 @@ impl Editor {
             if let Some(pipeline) = &self.canvas_pipeline {
                 ui.painter().with_clip_rect(rect).add(pipeline.shape(rect, draw));
             }
+            // The document's edge, so a transparent or empty canvas still shows its area
+            let corner =
+                |image: Pos2| -> Pos2 { rect.min + self.view.image_to_canvas(image).to_vec2() / pixels_per_point };
+            let area: Rect =
+                Rect::from_min_max(corner(Pos2::ZERO), corner(Pos2::new(image_size[0] as f32, image_size[1] as f32)));
+            let edge: egui::Stroke = egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color);
+            ui.painter().with_clip_rect(rect).rect_stroke(area, 0.0, edge, egui::StrokeKind::Outside);
         }
         if selection_srv.is_some() {
             // The ants march
@@ -1040,6 +1105,18 @@ impl TabViewer for Editor {
 
     fn is_closeable(&self, _tab: &Tab) -> bool {
         false
+    }
+
+    /// The Canvas tab's left body margin is only the room for the dock frame's line: the tool strip starts right
+    /// after it, so the strip's own margins are the only ones around the buttons (centred between the frame line and
+    /// the strip's separator as drawn).
+    fn tab_style_override(&self, tab: &Tab, global: &egui_dock::TabStyle) -> Option<egui_dock::TabStyle> {
+        if *tab != Tab::Canvas {
+            return None;
+        }
+        let mut style: egui_dock::TabStyle = global.clone();
+        style.tab_body.inner_margin.left = global.tab_body.stroke.width.ceil() as i8 + 1;
+        Some(style)
     }
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {

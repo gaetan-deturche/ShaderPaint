@@ -1506,6 +1506,11 @@ impl LayerStack {
     }
 
     /// The final composite as recorded by the last complete `composite` call.
+    /// A transparent 1×1 texture (reads past it are 0 too): what shows with no visible layer.
+    pub fn empty_srv(&self) -> u32 {
+        self.empty.srv
+    }
+
     pub fn output(&self) -> Option<&Texture> {
         let id: u64 = self.output_layer?;
         self.layers.iter().find(|layer: &&Layer| layer.id == id).and_then(|layer: &Layer| layer.composite.as_ref())

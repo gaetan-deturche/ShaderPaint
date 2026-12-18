@@ -1,8 +1,12 @@
 //! The Layers panel: the selected layer's blend mode and opacity, the stack top first (visibility, kind, name, problems,
 //! mask), and a footer to add / mask / move / delete layers.
 
+use anyhow::Result;
 use egui::Ui;
-use shaderpaint_core::effect::{self, Effect};
+use half::f16;
+use shaderpaint_core::effect::{self, Effect, Pass};
+use shaderpaint_core::gpu::Gpu;
+use shaderpaint_core::image_io::LinearImage;
 use shaderpaint_core::layers::{BlendMode, Layer, LayerContent};
 
 use std::sync::Arc;
@@ -22,6 +26,8 @@ pub enum NewLayer {
     Shader,
     Generator,
     Blur,
+    /// A transparent pixel layer, the canvas size.
+    Pixel,
 }
 
 impl NewLayer {
@@ -30,26 +36,51 @@ impl NewLayer {
             "shader" => Some(NewLayer::Shader),
             "generator" => Some(NewLayer::Generator),
             "blur" => Some(NewLayer::Blur),
+            "pixel" => Some(NewLayer::Pixel),
             _ => None,
         }
     }
 
-    pub fn effect(self) -> (Effect, bool) {
+    /// The effect and whether it is a generator (None: a pixel layer).
+    pub fn effect(self) -> Option<(Effect, bool)> {
         match self {
-            NewLayer::Shader => (effect::presets::adjustment(), false),
-            NewLayer::Generator => (effect::presets::generator(), true),
-            NewLayer::Blur => (effect::presets::blur(), false),
+            NewLayer::Shader => Some((effect::presets::adjustment(), false)),
+            NewLayer::Generator => Some((starter_generator(), true)),
+            NewLayer::Blur => Some((effect::presets::blur(), false)),
+            NewLayer::Pixel => None,
         }
     }
 }
 
+/// A generator that shows something at once: the uv gradient, a body to replace.
+pub fn starter_generator() -> Effect {
+    Effect {
+        name: "Generator".into(),
+        params: Vec::new(),
+        common: String::new(),
+        passes: vec![Pass::new(
+            "Output",
+            "// uv: 0..1 across the canvas, pixel: the pixel's position\nreturn float4(uv, 0.0, 1.0);",
+        )],
+    }
+}
+
 /// Adds a layer of that kind above the selection and selects it.
-pub fn add_layer(document: &mut Document, kind: NewLayer) -> u64 {
-    let (effect, generator): (Effect, bool) = kind.effect();
-    let name: String = effect.name.clone();
-    let id: u64 = document.stack.add_effect_layer(&name, effect, generator);
+pub fn add_layer(gpu: &Gpu, document: &mut Document, kind: NewLayer) -> Result<u64> {
+    let id: u64 = match kind.effect() {
+        Some((effect, generator)) => {
+            let name: String = effect.name.clone();
+            document.stack.add_effect_layer(&name, effect, generator)
+        }
+        None => {
+            let [width, height]: [u32; 2] = document.size();
+            let transparent: LinearImage =
+                LinearImage { width, height, pixels: vec![f16::ZERO; width as usize * height as usize * 4] };
+            document.stack.add_pixel_layer(gpu, "Pixel layer", &transparent)?
+        }
+    };
     document.place_above_selection(id);
-    id
+    Ok(id)
 }
 
 const THUMBNAIL: f32 = 22.0;
@@ -170,6 +201,10 @@ pub fn layers_ui(
                 ui.add(egui::Slider::new(&mut layer.opacity, 0.0..=1.0)).on_hover_text("Opacity");
             });
             hang_notice(ui, document, index);
+        }
+        None if document.stack.layers.is_empty() => {
+            ui.weak("No layers yet. Start with:");
+            empty_buttons(ui, actions);
         }
         None => {
             ui.weak("Select a layer");
@@ -338,12 +373,34 @@ fn add_menu(ui: &mut Ui, actions: &mut Vec<Action>) {
         ),
         (Icon::Sparkles, "Generator", "Draws an image over what is below", Action::AddLayer(NewLayer::Generator)),
         (Icon::Layers, "Blur", "A two-pass shader layer", Action::AddLayer(NewLayer::Blur)),
+        (Icon::Image, "Pixel layer", "A transparent layer to paint on", Action::AddLayer(NewLayer::Pixel)),
         (Icon::ImagePlus, "Image…", "A pixel layer from a file the canvas size", Action::AddImageLayer(None)),
     ] {
         if ui.button(icons::labelled(icon, label)).on_hover_text(tooltip).clicked() {
             actions.push(action);
         }
     }
+}
+
+/// The empty stack's starting points.
+fn empty_buttons(ui: &mut Ui, actions: &mut Vec<Action>) {
+    ui.horizontal_wrapped(|ui: &mut Ui| {
+        for (icon, label, tooltip, action) in [
+            (
+                Icon::Sparkles,
+                "Generator",
+                "A shader that draws an image from nothing",
+                Action::AddLayer(NewLayer::Generator),
+            ),
+            (Icon::Blend, "Shader", "A shader that adjusts what is below it", Action::AddLayer(NewLayer::Shader)),
+            (Icon::Image, "Pixel layer", "A transparent layer to paint on", Action::AddLayer(NewLayer::Pixel)),
+            (Icon::ImagePlus, "Image…", "A pixel layer from a file", Action::AddImageLayer(None)),
+        ] {
+            if ui.button(icons::labelled(icon, label)).on_hover_text(tooltip).clicked() {
+                actions.push(action);
+            }
+        }
+    });
 }
 
 /// A layer's mask: add one, or toggle / invert / view / delete / apply it.

@@ -111,7 +111,7 @@ impl BrushState {
             .response
             .on_hover_text("The shader layer whose effect the brush paints, evaluated on the painted layer's pixels");
         if create {
-            let (effect, generator) = crate::layers_ui::NewLayer::Shader.effect();
+            let (effect, generator) = crate::layers_ui::NewLayer::Shader.effect().expect("an effect");
             let id: u64 = document.stack.add_effect_layer("Brush effect", effect, generator);
             if let Some(layer) = document.stack.layer_mut(id) {
                 layer.visible = false;

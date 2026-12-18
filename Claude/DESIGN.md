@@ -184,6 +184,16 @@ Fewer words, icons with tooltips (proposal: `Claude/ui-review/PROPOSAL.md`, scre
 - **Effect**: header = name + compile status icon (tooltip in words) + reset / parameter table / generated HLSL
   toggles; values (or the table) on the left, pass tabs (error badges) + gear popover (name, size, format, order,
   remove) + code on the right; the effect's messages in a strip under the code (click = go to the tab).
+- **File → New… (Ctrl+N)**: width × height and "Start with": Generator (default; a generator layer, selected, its
+  Output code open: `return float4(uv, 0.0, 1.0);`), Empty pixel layer, Nothing. Enter accepts; the last values are
+  kept in `settings.json` in the settings folder. Without a visible layer the canvas still shows the document's
+  area (checkerboard) and every document gets an outline. Empty Layers panel: Generator / Shader / Pixel layer /
+  Image… buttons; empty Effect panel: a Generator layer button. The Layers + menu has "Pixel layer" (transparent).
+- **File → Open Recent**: the last 10 files opened (images, DDS, projects) or saved as projects, newest first,
+  numbered, path in the tooltip; a missing file shows disabled with "(missing)"; Clear Recent; an entry opens like
+  File → Open (unsaved-changes question included). Restoring a recovery file doesn't count. Stored in
+  `recent.json` in the settings folder (`SHADERPAINT_SETTINGS_DIR`, else `%LOCALAPPDATA%\ShaderPaint`), written
+  atomically; unreadable = empty. Paths compare after `std::path::absolute`, case-insensitively.
 - **History**: undo / redo icons; step count and memory in a tooltip. **Status bar**: pixel readout, short
   message (the document's path, size, source in its tooltip), GPU icon (adapter name).
 - The **Image tab is gone** (crop → options bar; exposure, zoom → options bar's display controls; pixel → status

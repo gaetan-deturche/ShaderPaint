@@ -60,7 +60,20 @@ impl EffectPanel {
         language: Option<&mut LanguageClient>,
     ) {
         let Some(index) = document.selected.and_then(|selected: u64| document.stack.index_of(selected)) else {
-            ui.weak("Select a shader or generator layer");
+            if document.stack.layers.is_empty() {
+                ui.horizontal(|ui: &mut Ui| {
+                    ui.weak("No layers yet.");
+                    if ui
+                        .button(icons::labelled(Icon::Sparkles, "Generator layer"))
+                        .on_hover_text("A shader that draws an image from nothing, to write here")
+                        .clicked()
+                    {
+                        actions.push(Action::AddLayer(crate::layers_ui::NewLayer::Generator));
+                    }
+                });
+            } else {
+                ui.weak("Select a shader or generator layer in Layers (click its name) to edit its code here");
+            }
             return;
         };
         // Layers below the selected one, for image inputs
