@@ -10,7 +10,7 @@ use std::sync::Arc;
 use egui::{Color32, Rect, Sense, Stroke, Vec2};
 use shaderpaint_core::layers::LayerMask;
 
-use crate::canvas::{CanvasDraw, CanvasPipeline, CanvasView};
+use crate::canvas::{self, CanvasDraw, CanvasPipeline, CanvasView};
 use crate::document::Document;
 use crate::editor::{Action, SrvHandles};
 use crate::icons::{self, Icon};
@@ -79,6 +79,7 @@ fn mask_thumbnail(
         selection_srv: None,
         mask_view: true,
         time: 0.0,
+        channels: canvas::ALL_CHANNELS,
     };
     ui.painter().with_clip_rect(rect).add(canvas_pipeline.shape(rect, draw));
     let color: Color32 = if highlighted { ui.visuals().selection.stroke.color } else { ui.visuals().weak_text_color() };

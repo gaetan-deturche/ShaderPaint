@@ -43,7 +43,7 @@ use winit::window::{Icon, Window, WindowId};
 use crate::canvas::CanvasPipeline;
 use crate::document::{CpuDocument, Document};
 use crate::editor::{Action, Editor, SrvHandles, Tab, UpdateProgress};
-use crate::script::{FrameRequests, Script};
+use crate::script::{FrameRequests, Probe, Script};
 use crate::swapchain::{BACK_BUFFER_FORMAT, FRAME_COUNT, Frame, Swapchain};
 
 /// This build's version: what the update manifest is compared with (the release tag must match it).
@@ -58,16 +58,25 @@ struct Options {
     /// `--ui-scale <pixels per point>`: the same 1280×800-point window at this scale whatever the monitor's DPI
     /// (GUI tests run at 1: a quarter of the pixels of the user's 200%).
     ui_scale: Option<f32>,
+    /// `--window <w>x<h>`: the window's size in points (layout tests at small sizes).
+    window: [f64; 2],
 }
 
-const USAGE: &str = "usage: shaderpaint [image] [--warp] [--ui-scale <s>] [--script <file> [--check]]";
+const USAGE: &str =
+    "usage: shaderpaint [image] [--warp] [--ui-scale <s>] [--window <w>x<h>] [--script <file> [--check]]";
 
 /// The window's size in points.
 const WINDOW_POINTS: [f64; 2] = [1280.0, 800.0];
 
 fn parse_options() -> Result<Options> {
-    let mut options: Options =
-        Options { open: None, script: None, adapter: AdapterKind::Hardware, check: false, ui_scale: None };
+    let mut options: Options = Options {
+        open: None,
+        script: None,
+        adapter: AdapterKind::Hardware,
+        check: false,
+        ui_scale: None,
+        window: WINDOW_POINTS,
+    };
     let mut arguments = std::env::args_os().skip(1);
     while let Some(argument) = arguments.next() {
         match argument.to_str() {
@@ -80,6 +89,14 @@ fn parse_options() -> Result<Options> {
                     bail!("--ui-scale {scale}: between 0.5 and 4");
                 }
                 options.ui_scale = Some(scale);
+            }
+            Some("--window") => {
+                let value: String = arguments.next().and_then(|value| value.into_string().ok()).unwrap_or_default();
+                let size: Option<[f64; 2]> =
+                    value.split_once('x').and_then(|(width, height)| Some([width.parse().ok()?, height.parse().ok()?]));
+                options.window = size
+                    .filter(|size: &[f64; 2]| size.iter().all(|side: &f64| (200.0..=8000.0).contains(side)))
+                    .ok_or_else(|| anyhow!("--window wants <width>x<height> in points, 200 to 8000\n{USAGE}"))?;
             }
             Some("--script") => options.script = Some(arguments.next().ok_or_else(|| anyhow!(USAGE))?.into()),
             Some(flag) if flag.starts_with("--") => bail!("unknown option {flag}\n{USAGE}"),
@@ -230,10 +247,10 @@ fn window_title(editor: &Editor) -> String {
 impl App {
     fn create_session(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
         let attributes = Window::default_attributes().with_title("ShaderPaint");
+        let [width, height]: [f64; 2] = self.options.window;
         let attributes = match self.options.ui_scale {
-            Some(scale) => attributes
-                .with_inner_size(PhysicalSize::new(WINDOW_POINTS[0] * scale as f64, WINDOW_POINTS[1] * scale as f64)),
-            None => attributes.with_inner_size(LogicalSize::new(WINDOW_POINTS[0], WINDOW_POINTS[1])),
+            Some(scale) => attributes.with_inner_size(PhysicalSize::new(width * scale as f64, height * scale as f64)),
+            None => attributes.with_inner_size(LogicalSize::new(width, height)),
         };
         let attributes = attributes.with_window_icon(app_icon(true)).with_taskbar_icon(app_icon(false));
         let window: Arc<Window> = Arc::new(event_loop.create_window(attributes)?);
@@ -405,7 +422,11 @@ impl App {
             &primitives,
             output.textures_delta,
         )?;
-        let captured: Option<Vec<u8>> = session.swapchain.end(gpu, frame, requests.capture.is_some())?;
+        let captured: Option<Vec<u8>> =
+            session.swapchain.end(gpu, frame, requests.capture.is_some() || requests.probe.is_some())?;
+        if let (Some(probe), Some(pixels), Some(script)) = (&requests.probe, &captured, &mut self.script) {
+            check_probe(script, &session.editor, probe, output.pixels_per_point, session.swapchain.size, pixels);
+        }
         if let (Some(path), Some(pixels)) = (&requests.capture, captured) {
             save_capture(path, session.swapchain.size, pixels)?;
         }
@@ -903,6 +924,30 @@ fn file_name(path: &Path) -> String {
 }
 
 /// The back buffer as an 8-bit PNG (its bytes are already sRGB-encoded).
+/// `expect-pixel`: the drawn colour at the centre of an image pixel against the expected one.
+fn check_probe(
+    script: &mut Script,
+    editor: &Editor,
+    probe: &Probe,
+    pixels_per_point: f32,
+    size: [u32; 2],
+    pixels: &[u8],
+) {
+    let canvas_min: egui::Vec2 =
+        editor.canvas_rect.map_or(egui::Vec2::ZERO, |rect| rect.min.to_vec2()) * pixels_per_point;
+    let target: egui::Pos2 = editor.view.image_to_canvas(probe.image + egui::Vec2::splat(0.5)) + canvas_min;
+    let (x, y): (u32, u32) = (target.x as u32, target.y as u32);
+    if x >= size[0] || y >= size[1] {
+        script.fail(&format!("expect-pixel {:?}: off screen at ({x}, {y})", probe.image));
+        return;
+    }
+    let start: usize = ((y * size[0] + x) * 4) as usize;
+    let got: [u8; 3] = [pixels[start], pixels[start + 1], pixels[start + 2]];
+    let close: bool = got.iter().zip(probe.rgb).all(|(got, wanted)| got.abs_diff(wanted) <= probe.tolerance);
+    let line: String = format!("expect-pixel {:?} at ({x}, {y}): {got:?}, expected {:?}", probe.image, probe.rgb);
+    if close { script.log(&format!("{line} ok")) } else { script.fail(&line) }
+}
+
 fn save_capture(path: &Path, size: [u32; 2], pixels: Vec<u8>) -> Result<()> {
     let image: image_rgba::Buffer =
         image_rgba::Buffer::from_raw(size[0], size[1], pixels).ok_or_else(|| anyhow!("capture size mismatch"))?;

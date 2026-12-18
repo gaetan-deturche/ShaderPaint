@@ -10,7 +10,7 @@ use shaderpaint_core::image_io::ExportFormat;
 use windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE;
 
 use crate::brush_ui::{self, BrushState};
-use crate::canvas::{CanvasDraw, CanvasPipeline, CanvasView};
+use crate::canvas::{self, CanvasDraw, CanvasPipeline, CanvasView};
 use crate::document::Document;
 use crate::effect_ui::EffectPanel;
 use crate::icons::{self, Icon};
@@ -113,7 +113,10 @@ impl SrvHandles {
     }
 }
 
-const TOOL_STRIP_WIDTH: f32 = 36.0;
+/// The tool strip: square buttons with an equal margin on both sides (the panel's width includes its margins and
+/// its separator line).
+pub const STRIP_BUTTON: f32 = 32.0;
+const STRIP_MARGIN: i8 = 4;
 const OPTIONS_BAR_HEIGHT: f32 = 30.0;
 
 /// Points per wheel "line" when the wheel reports pixels (touchpads), as egui-winit's line scroll.
@@ -127,6 +130,14 @@ const SAVE_AS_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers { shift: true, ..Modifiers::COMMAND }, Key::S);
 const FIT_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
 const ACTUAL_SIZE_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1);
+/// Ctrl+2 shows every channel; Ctrl+3..6 act like clicking R, G, B, A in the options bar.
+const ALL_CHANNELS_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num2);
+const CHANNELS: [(u32, &str, &str, Key); 4] = [
+    (0b0001, "R", "red", Key::Num3),
+    (0b0010, "G", "green", Key::Num4),
+    (0b0100, "B", "blue", Key::Num5),
+    (0b1000, "A", "alpha", Key::Num6),
+];
 const UNDO_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
 const REDO_SHORTCUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
 const REDO_SHIFT_SHORTCUT: KeyboardShortcut =
@@ -165,10 +176,16 @@ pub struct Editor {
     pub view: CanvasView,
     /// View exposure in EV: display only, the pixels are never changed or clamped.
     pub exposure: f32,
+    /// Channels the canvas shows (`canvas::ALL_CHANNELS` bits), display only; kept across documents.
+    pub channels: u32,
     /// Fit the view once the canvas size is known (after opening).
     pub fit_pending: bool,
     /// The canvas panel's rect in points, from the last frame.
     pub canvas_rect: Option<Rect>,
+    /// The options bar's tool options and display controls rects, from the last frame (layout checks).
+    pub options_layout: Option<(Rect, Rect)>,
+    /// The tool strip's panel rect and its buttons' rects, from the last frame (layout checks).
+    pub strip_layout: Option<(Rect, Vec<Rect>)>,
     pub hover: Option<Hover>,
     /// (x, y, composite key) of the last pixel read back for `hover`.
     pub hover_read: Option<(u32, u32, u64)>,
@@ -178,7 +195,7 @@ pub struct Editor {
     pub adapter_name: String,
     /// None while the GPU is being replaced (a lost device).
     canvas_pipeline: Option<Arc<CanvasPipeline>>,
-    canvas_size_px: Vec2,
+    pub canvas_size_px: Vec2,
     /// A message shown in a window until dismissed (a lost and recovered GPU).
     pub alert: Option<(String, String)>,
     /// `--script`'s `lose-device`: the app removes the device after this frame's submissions.
@@ -265,8 +282,11 @@ impl Editor {
             language: LanguageClient::for_this_exe().ok(),
             view: CanvasView::default(),
             exposure: 0.0,
+            channels: canvas::ALL_CHANNELS,
             fit_pending: false,
             canvas_rect: None,
+            options_layout: None,
+            strip_layout: None,
             hover: None,
             hover_read: None,
             status: None,
@@ -452,6 +472,14 @@ impl Editor {
         }
         if ui.input_mut(|input| input.consume_shortcut(&ACTUAL_SIZE_SHORTCUT)) {
             self.actual_size();
+        }
+        if ui.input_mut(|input| input.consume_shortcut(&ALL_CHANNELS_SHORTCUT)) {
+            self.channels = canvas::ALL_CHANNELS;
+        }
+        for (bit, _, _, key) in CHANNELS {
+            if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, key)) {
+                self.channels = canvas::click_channel(self.channels, bit);
+            }
         }
         // A focused text field keeps Ctrl+Z for its own undo
         if !ui.ctx().egui_wants_keyboard_input() {
@@ -671,6 +699,11 @@ impl Editor {
             if ui.button("Reset exposure").clicked() {
                 self.exposure = 0.0;
             }
+            let all =
+                egui::Button::new("Show all channels").shortcut_text(ui.ctx().format_shortcut(&ALL_CHANNELS_SHORTCUT));
+            if ui.add(all).clicked() {
+                self.channels = canvas::ALL_CHANNELS;
+            }
         });
         ui.menu_button("Help", |ui: &mut Ui| {
             if ui.button("Check for updates").clicked() {
@@ -699,44 +732,119 @@ impl Editor {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui: &mut Ui| {
                 ui.label(icons::text(Icon::Cpu).color(ui.visuals().weak_text_color()))
                     .on_hover_text(format!("GPU: {}", self.adapter_name));
-                if self.document.is_some() {
-                    ui.label(format!("{:.0}%", self.view.zoom * 100.0))
-                        .on_hover_text("Zoom: the wheel at the pointer, Ctrl+0 fits, Ctrl+1 = 100%");
-                }
-                let exposure: &str = "View exposure: display only, the pixels never change (View → Reset exposure)";
-                ui.add(
-                    egui::DragValue::new(&mut self.exposure)
-                        .range(MIN_EXPOSURE..=MAX_EXPOSURE)
-                        .speed(0.05)
-                        .fixed_decimals(1)
-                        .suffix(" EV"),
-                )
-                .on_hover_text(exposure);
-                ui.label(icons::text(Icon::Sun).color(ui.visuals().weak_text_color())).on_hover_text(exposure);
             });
         });
     }
 
-    /// The options of the chosen tool, in a row of fixed height (the canvas below never moves).
-    fn options_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui: &mut Ui| {
-            let tool: Tool = self.tools.tool;
-            if tool.selects() {
-                self.tools.selection_options(ui);
-            } else if brush_ui::is_brush(tool) {
-                self.brush.options_ui(ui, tool, self.document.as_mut());
-            } else if tool == Tool::Crop
-                && let Some(size) = self.document.as_ref().map(Document::size)
-            {
-                image_ops_ui::crop_options(ui, &mut self.crop, size, &mut self.actions);
-            }
+    /// R G B A toggles: display only, the readout keeps all four values. Laid out right to left.
+    fn channel_toggles(&mut self, ui: &mut Ui) {
+        let mut spacing: egui::Vec2 = ui.spacing().item_spacing;
+        spacing.x = 1.0;
+        ui.scope(|ui: &mut Ui| {
+            ui.spacing_mut().item_spacing = spacing;
+            self.channel_buttons(ui);
         });
     }
 
+    fn channel_buttons(&mut self, ui: &mut Ui) {
+        for (bit, letter, name, key) in CHANNELS.iter().rev() {
+            let shown: bool = self.channels & bit != 0;
+            let tip: String = format!(
+                "Show the {name} channel ({}). From all channels: only {name}; \
+                 again: all channels; otherwise adds or removes it. One channel shows as grey. Display only.",
+                ui.ctx().format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, *key))
+            );
+            let text: egui::RichText = egui::RichText::new(*letter).monospace();
+            if ui
+                .add(egui::Button::selectable(shown && self.channels != canvas::ALL_CHANNELS, text))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.channels = canvas::click_channel(self.channels, *bit);
+            }
+        }
+    }
+
+    /// The canvas's display controls (view only, any tool): exposure, channels, zoom. Laid out right to left.
+    fn display_controls(&mut self, ui: &mut Ui) {
+        let has_document: bool = self.document.is_some();
+        let actual = format!("Actual pixels, 100% ({})", ui.ctx().format_shortcut(&ACTUAL_SIZE_SHORTCUT));
+        if ui.add_enabled(has_document, egui::Button::new("1:1")).on_hover_text(actual).clicked() {
+            self.actual_size();
+        }
+        let fit = format!("Fit to window ({})", ui.ctx().format_shortcut(&FIT_SHORTCUT));
+        if ui.add_enabled(has_document, egui::Button::new("Fit")).on_hover_text(fit).clicked() {
+            self.fit();
+        }
+        let zoom: String = if has_document { format!("{:.0}%", self.view.zoom * 100.0) } else { "–".into() };
+        ui.add_sized([44.0, ui.available_height()], egui::Label::new(zoom))
+            .on_hover_text("Zoom: the wheel zooms at the pointer");
+        ui.separator();
+        self.channel_toggles(ui);
+        ui.separator();
+        let exposure: &str = "View exposure in stops: display only, the pixels never change. Right-click resets it.";
+        let field: egui::Response = ui
+            .add(
+                egui::DragValue::new(&mut self.exposure)
+                    .range(MIN_EXPOSURE..=MAX_EXPOSURE)
+                    .speed(0.05)
+                    .fixed_decimals(1),
+            )
+            .on_hover_text(exposure);
+        if field.secondary_clicked() {
+            self.exposure = 0.0;
+        }
+        ui.label(icons::labelled(Icon::Sun, "EV")).on_hover_text(exposure);
+    }
+
+    /// The options of the chosen tool on the left, the display controls on the right, in a row of fixed height (the
+    /// canvas below never moves). The tool options are clipped to what the display controls leave.
+    fn options_bar(&mut self, ui: &mut Ui) {
+        let bar: Rect = ui.max_rect();
+        let display: Rect = ui
+            .scope_builder(
+                egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui: &mut Ui| {
+                    ui.set_clip_rect(bar.intersect(ui.clip_rect()));
+                    self.display_controls(ui);
+                },
+            )
+            .response
+            .rect;
+        let gap: f32 = ui.spacing().item_spacing.x * 2.0;
+        let options: Rect = Rect::from_min_max(bar.min, egui::pos2((display.min.x - gap).max(bar.min.x), bar.max.y));
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(options).layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui: &mut Ui| {
+                ui.set_clip_rect(options.intersect(ui.clip_rect()));
+                self.tool_options(ui);
+            },
+        );
+        self.options_layout = Some((options, display));
+    }
+
+    /// The options of the chosen tool.
+    fn tool_options(&mut self, ui: &mut Ui) {
+        let tool: Tool = self.tools.tool;
+        if tool.selects() {
+            self.tools.selection_options(ui);
+        } else if brush_ui::is_brush(tool) {
+            self.brush.options_ui(ui, tool, self.document.as_mut());
+        } else if tool == Tool::Crop
+            && let Some(size) = self.document.as_ref().map(Document::size)
+        {
+            image_ops_ui::crop_options(ui, &mut self.crop, size, &mut self.actions);
+        }
+    }
+
     fn canvas_ui(&mut self, ui: &mut Ui) {
-        egui::Panel::left("tool strip").resizable(false).exact_size(TOOL_STRIP_WIDTH).show(ui, |ui: &mut Ui| {
-            self.tools.strip(ui);
-        });
+        let separator: f32 = ui.visuals().widgets.noninteractive.bg_stroke.width.round();
+        let strip = egui::Panel::left("tool strip")
+            .resizable(false)
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(STRIP_MARGIN, 4)))
+            .exact_size(STRIP_BUTTON + 2.0 * STRIP_MARGIN as f32 + separator)
+            .show(ui, |ui: &mut Ui| self.tools.strip(ui));
+        self.strip_layout = Some((strip.response.rect, strip.inner));
         egui::Panel::top("tool options").resizable(false).exact_size(OPTIONS_BAR_HEIGHT).show(ui, |ui: &mut Ui| {
             self.options_bar(ui);
         });
@@ -853,6 +961,7 @@ impl Editor {
                 image_size,
                 view: self.view,
                 exposure: self.exposure,
+                channels: self.channels,
                 selection_srv,
                 mask_view: mask_srv.is_some(),
                 time: self.started.elapsed().as_secs_f32(),

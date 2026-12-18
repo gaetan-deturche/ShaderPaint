@@ -4,7 +4,9 @@
 //! Commands, one per line (`#` starts a comment); pointer coordinates are in points from the canvas's top-left:
 //! `open <path>`, `export <png8|png16|exr-half|exr-float|dds8|dds-half|dds-float> <path>`, `move <x> <y>`, `wheel <x> <y> <notches>`,
 //! `drag <primary|middle> <x0> <y0> <x1> <y1>`, `key [ctrl+]<key>`, `exposure <ev>`, `wait <frames>`, `state`,
-//! `capture <png path>` (the back buffer), `quit`.
+//! `capture <png path>` (the back buffer), `quit`, `channels <all|none|any of rgba>` (the view's channel filter),
+//! `expect-pixel <image x> <image y> <r> <g> <b> [tolerance]` (the back buffer's 8-bit sRGB colour at that image
+//! pixel's centre, as drawn this frame; a mismatch is an error line).
 //! Layers and effects (acting on the selected layer): `new <w> <h>`, `add-layer <shader|generator|blur>`,
 //! `select <layer name>`, `layer <visible|opacity|blend> <value>`, `param <name> <values…>`,
 //! `add-param <name> <float|float2|float3|float4|int|bool|Image>`, `code <tab> <text>` (`\n` = new line),
@@ -47,6 +49,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::canvas;
 use anyhow::{Context, Result, anyhow, bail};
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, TouchPhase, Vec2};
 use shaderpaint_core::canvas_ops::{Anchor, CanvasOp, Filter};
@@ -67,6 +70,8 @@ enum Step {
     Key(Key, Modifiers),
     Action(Action),
     Exposure(f32),
+    Channels(u32),
+    ExpectPixel(Probe),
     Wait(u32),
     /// At least one frame, then until the editor is idle (deadline set on the first frame).
     Settle(Option<Instant>),
@@ -75,6 +80,8 @@ enum Step {
     /// Until this many update checks answered.
     WaitChecks(u32, Option<Instant>),
     State,
+    /// Logs the tool strip's and options bar's layout; strip buttons off-centre by more than 1 px fail.
+    CheckLayout,
     Capture(PathBuf),
     Quit,
     /// A document edit made directly on the editor state.
@@ -150,7 +157,16 @@ pub struct Script {
 #[derive(Default)]
 pub struct FrameRequests {
     pub capture: Option<PathBuf>,
+    pub probe: Option<Probe>,
     pub quit: bool,
+}
+
+/// `expect-pixel`: what the canvas must show at an image pixel.
+#[derive(Clone, Copy, Debug)]
+pub struct Probe {
+    pub image: Pos2,
+    pub rgb: [u8; 3],
+    pub tolerance: u8,
 }
 
 /// How long a condition wait may take before it fails the script.
@@ -341,8 +357,35 @@ fn parse(line: &str) -> Result<Vec<Step>> {
             vec![Step::Key(key, modifiers)]
         }
         "exposure" => vec![Step::Exposure(number(&words, 1)?)],
+        "channels" => {
+            let spec: &str = words.get(1).copied().unwrap_or("");
+            let mut bits: u32 = 0;
+            match spec {
+                "all" => bits = canvas::ALL_CHANNELS,
+                "none" => {}
+                _ => {
+                    for letter in spec.chars() {
+                        bits |= match letter {
+                            'r' => 1,
+                            'g' => 2,
+                            'b' => 4,
+                            'a' => 8,
+                            _ => bail!("channels <all|none|any of rgba>, not {spec:?}"),
+                        };
+                    }
+                }
+            }
+            vec![Step::Channels(bits)]
+        }
+        "expect-pixel" => {
+            let image: Pos2 = point(&words, 1)?;
+            let rgb: [u8; 3] = [number(&words, 3)? as u8, number(&words, 4)? as u8, number(&words, 5)? as u8];
+            let tolerance: u8 = if words.len() > 6 { number(&words, 6)? as u8 } else { 2 };
+            vec![Step::ExpectPixel(Probe { image, rgb, tolerance })]
+        }
         "wait" => vec![Step::Wait(number(&words, 1)? as u32)],
         "state" => vec![Step::State],
+        "check-layout" => vec![Step::CheckLayout],
         "capture" => vec![Step::Capture(rest(line, "capture"))],
         "quit" => vec![Step::Quit],
         "new" => vec![Step::Action(Action::New(number(&words, 1)? as u32, number(&words, 2)? as u32))],
@@ -502,10 +545,50 @@ impl Script {
         self.log(&format!("error {line}"));
     }
 
+    fn check_layout(&mut self, editor: &Editor) {
+        let pixels_per_point: f32 = match editor.canvas_rect {
+            Some(rect) if rect.width() > 0.0 => editor.canvas_size_px.x / rect.width(),
+            _ => return self.fail("check-layout: no canvas yet"),
+        };
+        let Some((panel, buttons)) = &editor.strip_layout else {
+            return self.fail("check-layout: no tool strip yet");
+        };
+        // The strip's inside ends at its separator line, in the panel's rect
+        let inside_right: f32 = panel.max.x - 1.0;
+        let gaps: Vec<(f32, f32)> = buttons
+            .iter()
+            .map(|button| {
+                ((button.min.x - panel.min.x) * pixels_per_point, (inside_right - button.max.x) * pixels_per_point)
+            })
+            .collect();
+        let line: String = format!(
+            "layout ppp={pixels_per_point} strip=({:.1}..{:.1}) gaps px left/right {:?}",
+            panel.min.x,
+            panel.max.x,
+            gaps.iter().map(|(left, right)| format!("{left:.1}/{right:.1}")).collect::<Vec<String>>()
+        );
+        if gaps.iter().any(|(left, right)| (left - right).abs() > 1.0 || *left < 0.0 || *right < 0.0) {
+            self.fail(&line);
+        } else {
+            self.log(&line);
+        }
+        if let Some((options, display)) = editor.options_layout {
+            let line: String = format!(
+                "layout options=({:.1}..{:.1}) display=({:.1}..{:.1})",
+                options.min.x, options.max.x, display.min.x, display.max.x
+            );
+            if options.max.x > display.min.x {
+                self.fail(&format!("{line}: overlap"));
+            } else {
+                self.log(&line);
+            }
+        }
+    }
+
     fn state_line(editor: &Editor) -> String {
         let mut line: String = format!(
-            "state zoom={:.4} offset=({:.2}, {:.2}) exposure={:.2}",
-            editor.view.zoom, editor.view.offset.x, editor.view.offset.y, editor.exposure
+            "state zoom={:.4} offset=({:.2}, {:.2}) exposure={:.2} channels={:04b}",
+            editor.view.zoom, editor.view.offset.x, editor.view.offset.y, editor.exposure, editor.channels
         );
         if let Some(rect) = editor.canvas_rect {
             line += &format!(" canvas=({:.1}, {:.1})-({:.1}, {:.1})", rect.min.x, rect.min.y, rect.max.x, rect.max.y);
@@ -549,6 +632,17 @@ impl Script {
                 Step::Exposure(exposure) => {
                     editor.exposure = exposure;
                     continue;
+                }
+                Step::CheckLayout => {
+                    self.check_layout(editor);
+                    continue;
+                }
+                Step::Channels(bits) => {
+                    editor.channels = bits;
+                    continue;
+                }
+                Step::ExpectPixel(probe) => {
+                    requests.probe = Some(probe);
                 }
                 Step::Capture(path) => {
                     requests.capture = Some(path);

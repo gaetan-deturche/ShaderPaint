@@ -192,17 +192,25 @@ impl ToolState {
     }
 
     /// The vertical tool strip.
-    pub fn strip(&mut self, ui: &mut Ui) {
+    /// The tool buttons, square and centred; returns their rects.
+    pub fn strip(&mut self, ui: &mut Ui) -> Vec<egui::Rect> {
         ui.vertical_centered(|ui: &mut Ui| {
+            let mut rects: Vec<egui::Rect> = Vec::new();
             for tool in Tool::ALL {
                 if tool == Tool::Brush {
                     ui.separator();
                 }
-                if icons::toggle(ui, self.tool == tool, tool.icon(), tool.tooltip()).clicked() {
+                let button = egui::Button::selectable(self.tool == tool, icons::text(tool.icon()))
+                    .min_size(egui::Vec2::splat(crate::editor::STRIP_BUTTON));
+                let response: egui::Response = ui.add(button).on_hover_text(tool.tooltip());
+                if response.clicked() {
                     self.choose(tool);
                 }
+                rects.push(response.rect);
             }
-        });
+            rects
+        })
+        .inner
     }
 
     /// The selection tools' options: the combine mode and the feather radius.

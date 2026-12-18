@@ -135,7 +135,7 @@ fault; the D3D12 device is then lost. The app must survive it without losing wor
 - Conventions (same as ShaderCalc): explicit types on `let` bindings, rustfmt max_width 120, clippy clean.
 - Tests: headless layer/effect output checked on **WARP** against reference images. GUI tests on a hidden desktop (never steal the user's focus).
 
-## UI (revised 2026-11-27)
+## UI (revised 2026-11-27, display controls 2026-12-18)
 
 Fewer words, icons with tooltips (proposal: `Claude/ui-review/PROPOSAL.md`, screenshots `before/`, `after_N/`).
 
@@ -146,7 +146,16 @@ Fewer words, icons with tooltips (proposal: `Claude/ui-review/PROPOSAL.md`, scre
   B brush/shader brush, E eraser; a second press of M, L or B switches within the pair) and a **fixed-height
   options bar** (the canvas never moves when the tool changes): selection mode icons (replace / add / subtract /
   intersect; Shift / Alt still override) + feather, brush size / hardness / opacity / flow / colour + pen pressure
-  menu + spacing popover + the shader brush's effect combo, crop x y w h + apply / cancel.
+  menu + spacing popover + the shader brush's effect combo, crop x y w h + apply / cancel. The tool strip's
+  buttons are square (32 pt) with equal margins, the highlight inside the strip's separator.
+- **Display controls** (view only, always shown whatever the tool): their own group at the right end of the
+  options bar; the tool options take what is left and clip, never overlap. Exposure (sun icon + "EV", the field;
+  right-click or View → Reset exposure resets), **channel toggles** R G B A, zoom % + Fit + 1:1 (Ctrl+0 / Ctrl+1).
+  Channels: from all, clicking one shows only it; clicking the only one again shows all; otherwise a click adds or
+  removes it (Ctrl+3..6 = R G B A clicks, Ctrl+2 / View → Show all channels = all). One colour channel shows as
+  grey (after exposure), alpha alone as unencoded grey (0.5 = half grey), several colours in colour with the rest
+  0; alpha off = opaque, alpha on with colours = over the checkerboard. Per window, kept across documents, not
+  saved; the pixel readout keeps all four values. It filters the composite, which has no colour where alpha is 0.
 - **Layers**: blend + opacity of the selected layer above the list; rows = eye, kind icon (image = pixel, blend =
   shader, sparkles = generator), name (double-click renames; one name: the effect's follows the layer's),
   warning icon, mask thumbnail (click edits it, Alt+click views it alone, right-click = mask menu); footer =
@@ -155,8 +164,9 @@ Fewer words, icons with tooltips (proposal: `Claude/ui-review/PROPOSAL.md`, scre
   toggles; values (or the table) on the left, pass tabs (error badges) + gear popover (name, size, format, order,
   remove) + code on the right; the effect's messages in a strip under the code (click = go to the tab).
 - **History**: undo / redo icons; step count and memory in a tooltip. **Status bar**: pixel readout, short
-  message (the document's path, size, source in its tooltip), EV exposure field, zoom, GPU icon (adapter name).
-- The **Image tab is gone** (crop → options bar; exposure, zoom, pixel → status bar; file info → tooltip).
+  message (the document's path, size, source in its tooltip), GPU icon (adapter name).
+- The **Image tab is gone** (crop → options bar; exposure, zoom → options bar's display controls; pixel → status
+  bar; file info → tooltip).
 - **Docking kept** (the user's choice): the canvas stays a dock tab with the document name; the proposal's
   "canvas as the central area, not a dock tab" was left out.
 

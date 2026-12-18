@@ -85,6 +85,24 @@ pub struct CanvasPipeline {
     pipeline: GraphicsPipeline,
 }
 
+/// Every channel shown (`CanvasDraw::channels` bits: R, G, B, A).
+pub const ALL_CHANNELS: u32 = 0b1111;
+
+/// The channels shown after clicking `channel` (one bit): from all, only it; when it is the only one, all again;
+/// otherwise it toggles (none left = all).
+pub fn click_channel(shown: u32, channel: u32) -> u32 {
+    if shown == ALL_CHANNELS {
+        channel
+    } else if shown == channel {
+        ALL_CHANNELS
+    } else {
+        match shown ^ channel {
+            0 => ALL_CHANNELS,
+            next => next,
+        }
+    }
+}
+
 /// What one canvas draw needs; plain data so it can live in an egui paint callback.
 #[derive(Clone, Copy, Debug)]
 pub struct CanvasDraw {
@@ -97,6 +115,8 @@ pub struct CanvasDraw {
     /// The image is a mask read as grey: no exposure, no checkerboard.
     pub mask_view: bool,
     pub time: f32,
+    /// Channels shown, view only (bits R, G, B, A; 0 = all).
+    pub channels: u32,
 }
 
 impl CanvasPipeline {
@@ -119,7 +139,7 @@ impl CanvasPipeline {
             draw.image_size[1],
             flags,
             draw.time.to_bits(),
-            0,
+            draw.channels,
         ];
         let list = context.list;
         unsafe {

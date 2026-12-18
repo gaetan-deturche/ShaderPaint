@@ -1,6 +1,7 @@
 // The document on screen: linear RGBA16F × exposure, over a checkerboard, sRGB-encoded for the UNORM back buffer.
 // Point sampling (Load) when zoomed in, bilinear when zoomed out. Marching ants where the selection (t1) crosses
-// 50%; the mask view shows a mask (read as grey) without exposure.
+// 50%; the mask view shows a mask (read as grey) without exposure. The channel filter (view only): one channel shown
+// = grey and opaque (alpha unencoded), colour channels off = 0, alpha off = opaque (no checkerboard), none = all.
 
 #define ROOT_SIGNATURE \
     "RootConstants(num32BitConstants=9, b0), " \
@@ -21,6 +22,8 @@ cbuffer Constants : register(b0)
     uint Flags;
     // Seconds, for the ants' march
     float Time;
+    // Channels shown: bit 0 R, 1 G, 2 B, 3 A
+    uint Channels;
 };
 
 Texture2D<float4> Image : register(t0);
@@ -85,6 +88,23 @@ float4 PSMain(float4 position : SV_Position) : SV_Target
     if ((Flags & 2) != 0)
     {
         return float4(LinearToSrgb(saturate(color.rgb)), 1.0);
+    }
+    uint channels = Channels == 0 ? 15 : Channels;
+    if (channels == 8)
+    {
+        // Alpha is coverage, not light: 0.5 shows as half grey, unencoded
+        return float4(saturate(color.aaa), 1.0);
+    }
+    if (countbits(channels) == 1)
+    {
+        float value = channels == 1 ? color.r : channels == 2 ? color.g : color.b;
+        return float4(LinearToSrgb(saturate(value.xxx * ExposureScale)), 1.0);
+    }
+    // select, not a multiply: inf * 0 would be NaN
+    color.rgb = select(bool3((channels & 1) != 0, (channels & 2) != 0, (channels & 4) != 0), color.rgb, 0.0);
+    if ((channels & 8) == 0)
+    {
+        color.a = 1.0;
     }
     uint2 cell = uint2(position.xy) / 8;
     float checker = ((cell.x + cell.y) & 1) != 0 ? 0.20 : 0.10;
