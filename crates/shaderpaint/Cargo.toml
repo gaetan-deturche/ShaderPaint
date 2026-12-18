@@ -1,6 +1,6 @@
 [package]
 name = "shaderpaint"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 license.workspace = true
 description = "Image editor whose operations are HLSL shaders"
